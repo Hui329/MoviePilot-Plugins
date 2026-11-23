@@ -1,0 +1,142 @@
+"""MoviePilot V3 public SDK adapter; all transfers go through the native chain."""
+from __future__ import annotations
+
+import inspect
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from .logic import directory_key, plain, value
+
+
+class MoviePilotGateway:
+    """Create short-lived host facades; never retain sessions or ORM models."""
+
+    @staticmethod
+    def directories() -> list[dict]:
+        """Read existing directory settings via the public typed configuration Oper."""
+        from app.db.oper.systemconfig import SystemConfigOper
+        from app.schemas.types import SystemConfigKey
+        raw = SystemConfigOper().get(SystemConfigKey.Directories) or []
+        return [plain(item) for item in raw if isinstance(plain(item), dict)]
+
+    @staticmethod
+    def check_contracts() -> None:
+        """Fail visibly on hosts missing required V3 capabilities, before uploading."""
+        from app.chain.storage import StorageChain
+        from app.chain.transfer import TransferChain
+        from app.sdk.queries import list_transfer_history
+        required = {'fileitem', 'target_directory', 'transfer_type', 'background', 'preview', 'force', 'continue_callback'}
+        if not required.issubset(inspect.signature(TransferChain.do_transfer).parameters):
+            raise RuntimeError('当前MP缺少所需V3整理接口，请更新MP后再启用')
+        if not callable(list_transfer_history) or not hasattr(StorageChain, 'get_file_item_strict'):
+            raise RuntimeError('当前MP缺少V3只读历史或严格存储查询接口，请更新MP')
+
+    @staticmethod
+    def identity(obj: Any) -> tuple[str, str] | None:
+        """Normalize explicit V3 TMDB identity; don't mistake other sources for TMDB."""
+        source = plain(value(obj, 'media_source'))
+        if source not in (None, '', 'tmdb', 'themoviedb'):
+            return None
+        media_id = value(obj, 'media_id') or value(obj, 'tmdbid')
+        if str(media_id or '').isdigit() and int(media_id) > 0:
+            return 'themoviedb', str(int(media_id))
+        return None
+
+    @staticmethod
+    def histories(media_id: str | None = None) -> list[dict]:
+        """Read successful TV history using stable ID-sorted SDK pages."""
+        from app.schemas.types import MediaSource, MediaType
+        from app.sdk.queries import list_transfer_history
+        filters = {'status': True, 'media_types': [MediaType.TV], 'require_media_identity': True}
+        if media_id:
+            filters.update(media_source=MediaSource.TMDB, media_id=str(media_id))
+        else:
+            filters['media_sources'] = [MediaSource.TMDB]
+        result, page = [], 1
+        while True:
+            batch = list_transfer_history(filters=filters, page={
+                'page': page, 'count': 200, 'sort': {'field': 'id', 'direction': 'asc'},
+            })
+            result.extend(plain(item) for item in batch.items)
+            if not batch.has_next:
+                return result
+            page += 1
+
+    @staticmethod
+    def season(media_id: str, season: int) -> tuple[list, list]:
+        """Reuse the host's TMDB provider, credentials and proxy settings."""
+        from app.chain.tmdb import TmdbChain
+        chain = TmdbChain()
+        return chain.tmdb_seasons(tmdbid=int(media_id)), chain.tmdb_episodes(tmdbid=int(media_id), season=season)
+
+    @classmethod
+    def source_directory(cls, key: str, directories: list[dict]) -> dict:
+        """Resolve a configured local library selection; deleted selections fail closed."""
+        matches = [item for item in directories if directory_key(item) == key
+                   and (item.get('library_storage') or 'local') == 'local' and item.get('library_path')]
+        if len(matches) != 1:
+            raise ValueError('所选本地库配置已删除、更名或存在重复，请重新选择目录')
+        return matches[0]
+
+    @classmethod
+    def target_directory(cls, key: str, directories: list[dict]) -> dict:
+        """Reuse native directory rules but guarantee copy and reject overwriting conflicts."""
+        matches = [item for item in directories if directory_key(item) == key
+                   and item.get('library_storage') == 'u115' and item.get('library_path')]
+        if len(matches) != 1:
+            raise ValueError('所选115整理目标配置已删除、更名或存在重复，请重新选择')
+        return dict(matches[0], transfer_type='copy', overwrite_mode='never')
+
+    @staticmethod
+    def _transfer(source: dict, media_id: str, season: int, target: dict, preview: bool,
+                  include_sidecar: bool, active) -> tuple[bool, Any]:
+        """Call the stable native chain synchronously from a host scheduler worker."""
+        from app.chain.transfer import TransferChain
+        from app.schemas.file import FileItem
+        from app.schemas.system import TransferDirectoryConf
+        from app.schemas.types import MediaSource, MediaType
+        file_path = Path(source['source'])
+        stat = file_path.stat()
+        item = FileItem(storage='local', type='file', path=str(file_path), name=file_path.name,
+                        basename=file_path.stem, extension=file_path.suffix.lstrip('.'), size=stat.st_size,
+                        modify_time=stat.st_mtime, modify_time_ns=stat.st_mtime_ns)
+        return TransferChain().do_transfer(
+            fileitem=item, mtype=MediaType.TV, media_source=MediaSource.TMDB, media_id=str(media_id),
+            season=season, target_directory=TransferDirectoryConf.model_validate(target),
+            target_storage='u115', target_path=Path(target['library_path']), transfer_type='copy',
+            background=False, manual=False, force=True, preview=preview, reorganize=False,
+            sync_extra_files=include_sidecar, continue_callback=active,
+        )
+
+    @classmethod
+    def preview(cls, source: dict, media_id: str, season: int, target: dict, include_sidecar: bool, active) -> dict:
+        """Require exactly one native preview entry for each selected video."""
+        success, result = cls._transfer(source, media_id, season, target, True, include_sidecar, active)
+        items = result.get('items', []) if isinstance(result, dict) else []
+        if len(items) != 1 or (not success and not items[0].get('overwrite_skipped')):
+            raise RuntimeError(str(result.get('message') if isinstance(result, dict) else result) or 'MP整理预览失败或包含意外文件')
+        return items[0]
+
+    @classmethod
+    def copy(cls, source: dict, media_id: str, season: int, target: dict, include_sidecar: bool, active) -> None:
+        """Execute native copying; a submitted/queued task is never reported as done."""
+        success, result = cls._transfer(source, media_id, season, target, False, include_sidecar, active)
+        if not success:
+            raise RuntimeError(str(result.get('message') if isinstance(result, dict) else result) or 'MP原生整理未确认成功')
+
+    @staticmethod
+    def remote_item(path: str) -> dict | None:
+        """Distinguish confirmed absence from authentication/network/query failure."""
+        from app.chain.storage import StorageChain
+        item = StorageChain().get_file_item_strict(storage='u115', path=Path(path))
+        return plain(item) if item else None
+
+    @staticmethod
+    def matches(item: dict | None, target_path: str, size: int) -> bool:
+        """Match the exact native target video and a known nonzero size."""
+        if not item or item.get('type') != 'file':
+            return False
+        actual = item.get('path') or ''
+        return (PurePosixPath(actual) == PurePosixPath(target_path)
+                and PurePosixPath(actual).name == PurePosixPath(target_path).name
+                and isinstance(item.get('size'), int) and item['size'] == size and size > 0)

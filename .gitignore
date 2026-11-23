@@ -1,0 +1,6 @@
+_reference/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+dist/
+.venv/

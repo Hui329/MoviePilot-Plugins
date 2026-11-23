@@ -1,0 +1,15 @@
+{
+  "Completed115Transfer": {
+    "name": "完结剧集转存115",
+    "description": "某季集数齐全并稳定后，调用MP原生整理复制到115；支持手动确认，保留本地文件。",
+    "labels": "115,转存,电视剧,动漫,综艺",
+    "version": "0.1.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png",
+    "author": "local",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v0.1.0": "首版：按季完结等待、手动确认、目录选择、原生复制整理、115核验、任务恢复与重试；默认试运行，保留本地文件。"
+    }
+  }
+}
