@@ -46,6 +46,8 @@ class Workflow(unittest.TestCase):
         self.assertTrue(self.plugin.get_state(), self.plugin._error)
 
     def discover(self):
+        self.plugin.on_subscribe_complete(Event({'subscribe_info': {'media_source': 'themoviedb',
+            'media_id': '123', 'season': 1, 'type': '电视剧', 'name': 'Example'}}))
         self.plugin.api_scan()
         self.plugin.run_cycle()
         self.assertEqual(len(self.plugin._jobs), 1)
@@ -72,7 +74,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(job['state'], 'simulated')
         self.assertEqual(len(job['manifest']), 3)
         self.assertFalse(self.gateway.copied)
-        self.assertEqual(self.gateway.queries, 0)
+        self.assertEqual(self.gateway.history_queries, ['123', '123'])
 
     def test_99_metadata_waits_but_manual_override_works(self):
         self.gateway.seasons[0]['episode_count'] = 99
@@ -177,13 +179,46 @@ class Workflow(unittest.TestCase):
         self.assertEqual(len(self.plugin._jobs), 1)
         self.assertFalse(self.gateway.copied)
 
-    def test_event_and_history_switches_are_independent(self):
+    def test_scan_only_checks_completed_subscription_events(self):
         self.plugin.init_plugin(dict(self.config, watch_subscriptions=False))
         self.plugin.on_subscribe_complete(Event({'subscribe_info': {'media_source': 'themoviedb',
             'media_id': '123', 'season': 1, 'type': '电视剧'}}))
+        self.plugin.api_scan()
         self.plugin.run_cycle()
         self.assertFalse(self.plugin._events or self.plugin._jobs)
-        self.discover()  # Explicit scan is allowed with automatic history off.
+        self.assertFalse(self.gateway.history_queries)
+        self.assertNotIn('scan_history', self.plugin.get_form()[1])
+
+    def test_legacy_history_scan_setting_cannot_expand_query_scope(self):
+        self.plugin.init_plugin(dict(self.config, scan_history=True))
+        self.plugin.api_scan()
+        self.plugin.run_cycle()
+        self.assertFalse(self.gateway.history_queries)
+        self.plugin.on_subscribe_complete(Event({'subscribe_info': {'media_source': 'themoviedb',
+            'media_id': '123', 'season': 1, 'type': '电视剧'}}))
+        self.plugin.run_cycle()
+        self.assertEqual(self.gateway.history_queries, ['123'])
+
+    def test_non_subscribed_history_jobs_are_paused_until_matching_event(self):
+        key = logic.job_key('123', 1, logic.directory_key(self.local))
+        legacy_job = {'id': key, 'media_id': '123', 'season': 1,
+            'source_key': logic.directory_key(self.local), 'title': 'Example', 'origin': 'history',
+            'state': 'pending', 'attempts': 0, 'next_run': 0}
+        self.plugin.save_data('state', {'schema_version': 1, 'jobs': {key: legacy_job}})
+        self.plugin.stop_service()
+        restored = Plugin()
+        restored._gateway = self.gateway
+        restored.init_plugin(self.config)
+        restored.run_cycle()
+        self.assertEqual(restored._jobs[key]['state'], 'paused')
+        self.assertFalse(self.gateway.history_queries)
+        self.assertFalse(restored._confirm(key, 3)['success'])
+        self.assertEqual(restored._reset_failed(), 0)
+        restored.on_subscribe_complete(Event({'subscribe_info': {'media_source': 'themoviedb',
+            'media_id': '123', 'season': 1, 'type': '电视剧', 'name': 'Example'}}))
+        restored.run_cycle()
+        self.assertEqual(restored._jobs[key]['origin'], 'subscribe')
+        self.assertEqual(self.gateway.history_queries, ['123'])
 
     def test_non_tmdb_and_special_subscription_events_are_ignored(self):
         for source, season in [('bangumi', 1), ('themoviedb', 0)]:
@@ -237,14 +272,17 @@ class Workflow(unittest.TestCase):
         def histories(media_id=None):
             nonlocal arrived
             result = original(media_id)
-            if media_id is None and not arrived:
+            if media_id == '123' and not arrived:
                 arrived = True
                 self.plugin.api_scan()
             return result
         self.gateway.histories = histories
+        self.plugin.on_subscribe_complete(Event({'subscribe_info': {'media_source': 'themoviedb',
+            'media_id': '123', 'season': 1, 'type': '电视剧'}}))
         self.plugin.api_scan()
         self.plugin.run_cycle()
         self.assertTrue(self.plugin._scan_requested)
+        self.assertEqual(self.gateway.history_queries, ['123'])
 
     def test_future_state_version_is_preserved_without_execution(self):
         saved = {'schema_version': 999, 'jobs': {'future': {'custom': 'data'}}}

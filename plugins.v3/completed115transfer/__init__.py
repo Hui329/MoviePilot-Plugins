@@ -26,9 +26,9 @@ class Completed115Transfer(_PluginBase):
     """Persistent per-season tasks, with conservative automatic admission and manual override."""
 
     plugin_name = '完结剧集转存115'
-    plugin_desc = '某季集数齐全并稳定后，调用MP原生整理复制到115；支持手动确认，保留本地文件。'
+    plugin_desc = '只检查已完成订阅的电视剧；某季集数齐全并稳定后复制到115，保留本地文件。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.1.0'
+    plugin_version = '0.1.1'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100
@@ -54,7 +54,10 @@ class Completed115Transfer(_PluginBase):
         """Preserve per-library mappings and strictly validate numeric form values."""
         result = copy.deepcopy(DEFAULTS)
         result.update(config or {})
-        for key in ('enabled', 'dry_run', 'watch_subscriptions', 'scan_history', 'include_sidecar',
+        # Ignore the removed legacy switch so stale configs cannot turn broad
+        # library discovery back on.
+        result.pop('scan_history', None)
+        for key in ('enabled', 'dry_run', 'watch_subscriptions', 'include_sidecar',
                     'notify', 'onlyonce', 'retry_failed', 'manual_confirm'):
             if not isinstance(result[key], bool):
                 raise ValueError(f'{key}必须为布尔值，请重新保存插件配置')
@@ -92,7 +95,10 @@ class Completed115Transfer(_PluginBase):
                 self._scan_requested = bool(state.get('scan_requested', False))
                 self._scan_revision = int(state.get('scan_revision', 0))
                 for job in self._jobs.values():
-                    if job['state'] in BUSY_STATES or (job['state'] == 'simulated' and not normalized['dry_run']):
+                    if job.get('origin') == 'history':
+                        job.update(state='paused', next_run=0,
+                                   message='全库历史扫描任务已停用；只处理电视剧订阅完成事件')
+                    elif job['state'] in BUSY_STATES or (job['state'] == 'simulated' and not normalized['dry_run']):
                         job.update(state='pending', message='重载后重新检查本地及115，不直接信任旧核验状态', next_run=0)
             actions = {key: normalized.get(key) for key in ('onlyonce', 'retry_failed', 'manual_confirm')}
             normalized.update(onlyonce=False, retry_failed=False, manual_confirm=False)
@@ -189,7 +195,7 @@ class Completed115Transfer(_PluginBase):
         return [{'path': path_, 'endpoint': endpoint, 'methods': [method], 'auth': 'bear', 'summary': summary}
                 for path_, endpoint, method, summary in (
                     ('/records', self.api_records, 'GET', '查看任务和文件清单'),
-                    ('/scan', self.api_scan, 'POST', '扫描所选媒体库历史并检查'),
+                    ('/scan', self.api_scan, 'POST', '检查已完成订阅'),
                     ('/confirm', self.api_confirm, 'POST', '手动确认一季完结'),
                     ('/retry', self.api_retry, 'POST', '重试失败任务'),
                 )]
@@ -202,7 +208,7 @@ class Completed115Transfer(_PluginBase):
                     'enabled': self._enabled, 'dry_run': self._config['dry_run'], 'error': self._error}}
 
     def api_scan(self) -> dict:
-        """Persist an explicit scan even when automatic historical discovery is off."""
+        """Wake pending subscription candidates without scanning unrelated history."""
         if not self._enabled:
             return {'success': False, 'message': self._error or '请先启用插件并选择目录'}
         with self._state_lock:
@@ -210,14 +216,16 @@ class Completed115Transfer(_PluginBase):
             self._scan_revision += 1
             self._persist()
         scheduled = self._schedule()
-        return {'success': True, 'message': '扫描请求已保存', 'data': {'scheduled': scheduled}}
+        return {'success': True, 'message': '已保存订阅检查请求', 'data': {'scheduled': scheduled}}
 
     def _confirm(self, job_id: str, total: int) -> dict:
         """Allow a human to waive admission delay, never the copy/verification rules."""
         with self._state_lock:
             job = self._jobs.get(job_id)
             if not job:
-                return {'success': False, 'message': '请选择已有任务；可先扫描一次'}
+                return {'success': False, 'message': '请选择已收到订阅完成事件的任务'}
+            if job.get('origin') != 'subscribe':
+                return {'success': False, 'message': '此任务不是由电视剧订阅完成事件创建，不能确认或处理'}
             if job['state'] in BUSY_STATES:
                 return {'success': False, 'message': '任务正在处理，请结束后再操作'}
             if job['source_key'] not in self._config['source_directories']:
@@ -250,7 +258,7 @@ class Completed115Transfer(_PluginBase):
         reset = 0
         with self._state_lock:
             for job in self._jobs.values():
-                if job['state'] in ('failed', 'paused') and (not job_id or job['id'] == job_id):
+                if job.get('origin') == 'subscribe' and job['state'] in ('failed', 'paused') and (not job_id or job['id'] == job_id):
                     job.update(state='pending', attempts=0, next_run=0, message='用户请求重新检查', updated_at=time.time())
                     reset += 1
             self._persist()
@@ -320,11 +328,21 @@ class Completed115Transfer(_PluginBase):
                     'attempts': 0, 'next_run': 0, 'created_at': time.time(), 'updated_at': time.time(),
                     'files': [], 'manifest': [], 'observation': {}}
                 self._persist(token)
+            elif origin == 'subscribe' and self._jobs[key].get('origin') != 'subscribe':
+                # A real subscription event can safely re-admit an older task
+                # that was originally discovered by a full-history scan.
+                self._jobs[key].update(origin='subscribe', title=title or self._jobs[key]['title'],
+                    state='pending', message='已由电视剧订阅完成事件重新加入检查', manual=False,
+                    manual_total=0, attempts=0, next_run=0, files=[], manifest=[], observation={},
+                    updated_at=time.time())
+                self._persist(token)
         return key
 
     def _discover(self, rows: list[dict], directories: list[dict], cfg: dict, token: int,
                   requested: dict | None = None) -> set[str]:
-        """Find history-backed existing videos only within explicitly selected libraries."""
+        """Find files for one queued subscription, never for an unscoped history scan."""
+        if not requested:
+            return set()
         groups: dict[tuple[str, int], list[dict]] = {}
         for row in rows:
             identity = self._gateway.identity(row)
@@ -378,15 +396,6 @@ class Completed115Transfer(_PluginBase):
                 scan_requested = self._scan_requested
                 scan_revision = self._scan_revision
                 pending_events = copy.deepcopy(self._events)
-            if cfg['scan_history'] or scan_requested:
-                all_rows = self._gateway.histories()
-                self._discover(all_rows, directories, cfg, token)
-                with self._state_lock:
-                    if not self._active(token):
-                        raise Cancelled()
-                    if self._scan_revision == scan_revision:
-                        self._scan_requested = False
-                    self._persist(token)
             for event_id, event in pending_events.items():
                 media_id = event['media_id']
                 if media_id not in history_cache:
@@ -397,6 +406,13 @@ class Completed115Transfer(_PluginBase):
                         if self._events.get(event_id) == event:
                             self._events.pop(event_id, None)
                             self._persist(token)
+            # A manual scan is only a wake-up for queued subscription events.
+            # Clear it after this pass, but retain a request that arrived while
+            # a media-scoped history query was in progress.
+            with self._state_lock:
+                if scan_requested and self._scan_revision == scan_revision:
+                    self._scan_requested = False
+                    self._persist(token)
             with self._state_lock:
                 keys = list(self._jobs)
             for key in keys:
@@ -404,7 +420,7 @@ class Completed115Transfer(_PluginBase):
                     raise Cancelled()
                 with self._state_lock:
                     job = copy.deepcopy(self._jobs[key])
-                if job['source_key'] not in cfg['source_directories'] or job['state'] in ('completed', 'paused'):
+                if job.get('origin') != 'subscribe' or job['source_key'] not in cfg['source_directories'] or job['state'] in ('completed', 'paused'):
                     continue
                 if job.get('next_run', 0) > time.time():
                     continue

@@ -4,7 +4,7 @@ from __future__ import annotations
 from .logic import STATE_LABELS, directory_key
 
 DEFAULTS = {
-    'enabled': False, 'dry_run': True, 'watch_subscriptions': True, 'scan_history': False,
+    'enabled': False, 'dry_run': True, 'watch_subscriptions': True,
     'source_directories': [], 'target_directory': '', 'wait_days': 3,
     'check_interval_minutes': 60, 'retry_interval_minutes': 60, 'max_retries': 3,
     'include_sidecar': True, 'notify': True, 'onlyonce': False, 'retry_failed': False,
@@ -33,7 +33,7 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
     select_props = {'item-title': 'title', 'item-value': 'value', 'variant': 'outlined', 'class': 'mb-3', 'clearable': True}
     controls = [
         section('运行方式', [field('VSwitch', 'enabled', '启用插件'), field('VSwitch', 'dry_run', '试运行：只预览，不上传'),
-            field('VSwitch', 'watch_subscriptions', '监听新完成订阅'), field('VSwitch', 'scan_history', '定时扫描历史入库剧集'),
+            field('VSwitch', 'watch_subscriptions', '监听新完成的电视剧订阅'),
             field('VSwitch', 'include_sidecar', '由MP同步整理附属文件'), field('VSwitch', 'notify', '完成及失败通知')]),
         section('目录管理', [field('VSelect', 'source_directories', '扫描的本地媒体库', items=sources, multiple=True, chips=True, **select_props),
             field('VSelect', 'target_directory', '默认115整理目标目录', items=targets, **select_props),
@@ -50,14 +50,14 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
             {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
              '自动转存还要求两次一致的TMDB季集数据，复查间隔至少24小时。TMDB未明确日期、集数不一致、缺集或特别篇均等待处理。'}}]),
         section('手动确认本季完结', [
-            field('VSelect', 'manual_job', '选择任务（先扫描，再重新打开设置）', items=[
+            field('VSelect', 'manual_job', '选择订阅任务（等待本地整理记录后重新打开设置）', items=[
                 {'title': f"{j['title']} · 第{j['season']}季 · {STATE_LABELS.get(j['state'], j['state'])}", 'value': j['id']}
-                for j in jobs if j['state'] not in ('checking', 'transferring', 'verifying')], **select_props),
+                for j in jobs if j.get('origin') == 'subscribe' and j['state'] not in ('checking', 'transferring', 'verifying')], **select_props),
             field('VTextField', 'manual_total', '正确总集数（0使用TMDB；数据错误时填写）', type='number', min=0, max=1000),
             field('VSwitch', 'manual_confirm', '保存后确认本季完结并立即处理所选任务'),
             {'component': 'VAlert', 'props': {'type': 'warning', 'variant': 'tonal', 'text':
              '手动确认跳过播出日期、3天等待及24小时复查；仍校验本地集号和115文件。试运行开关仍然有效，想实际上传请先关闭试运行。'}}]),
-        section('立即操作（保存后执行，开关自动复位）', [field('VSwitch', 'onlyonce', '扫描所选本地库的历史并检查一次'),
+        section('立即操作（保存后执行，开关自动复位）', [field('VSwitch', 'onlyonce', '立即检查已完成订阅的电视剧'),
             field('VSwitch', 'retry_failed', '重新尝试失败/暂停任务')]),
     ]
     if error:
@@ -70,7 +70,7 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
 def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None = None) -> list[dict]:
     """Display task status and exact local-to-cloud video manifests."""
     content = [{'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
-                '首版只转存115，保留本地文件。手动确认、扫描和重试请在插件设置中操作。重新打开详情可查看最新进度。'}}]
+                '只检查已完成订阅的电视剧，不扫描整个本地媒体库。首版只转存115并保留本地文件。手动确认和重试请在插件设置中操作。重新打开详情可查看最新进度。'}}]
     if error:
         content.append({'component': 'VAlert', 'props': {'type': 'error', 'text': error}})
     if pending_subscriptions:
@@ -78,7 +78,7 @@ def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None 
             {'component': 'div', 'text': f"{item['title']} · 第{item['season']}季 · TMDB {item['media_id']}"}
             for item in pending_subscriptions]))
     if not jobs:
-        content.append({'component': 'VAlert', 'props': {'type': 'info', 'text': '暂无任务。选择目录后启用插件，或保存“扫描一次”。'}})
+        content.append({'component': 'VAlert', 'props': {'type': 'info', 'text': '暂无任务。插件只会检查启用后收到的电视剧订阅完成事件。'}})
     for job in sorted(jobs, key=lambda j: j.get('updated_at', 0), reverse=True):
         manifest = job.get('manifest', [])
         summary = f"{STATE_LABELS.get(job['state'], job['state'])} · 已核验{sum(bool(f.get('verified')) for f in manifest)}/{len(manifest)}个视频 · {job.get('message', '')}"

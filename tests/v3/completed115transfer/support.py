@@ -103,6 +103,7 @@ class FakeGateway:
         self.copied = []
         self.previewed = []
         self.queries = 0
+        self.history_queries = []
         self.failure_at = None
         self.on_copy = None
         self.query_error = False
@@ -116,6 +117,7 @@ class FakeGateway:
         return copy.deepcopy(self.dirs)
 
     def histories(self, media_id=None):
+        self.history_queries.append(media_id)
         return copy.deepcopy([h for h in self.rows if not media_id or h['media_id'] == media_id])
 
     def season(self, media_id, season):
