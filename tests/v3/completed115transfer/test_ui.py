@@ -1,0 +1,159 @@
+"""Read-only upload reporting, independent of live MP rendering."""
+import copy
+import unittest
+
+from support import plugin_module
+
+ui = plugin_module.ui
+
+
+def nodes(tree):
+    for node in tree if isinstance(tree, list) else [tree]:
+        yield node
+        yield from nodes(node.get('content', []))
+
+
+def visible_text(tree):
+    return '\n'.join(str(node.get('text') or node.get('props', {}).get('text') or '') for node in nodes(tree))
+
+
+class UploadReport(unittest.TestCase):
+    def setUp(self):
+        self.files = [
+            {'source': f'/library/Example/Example.S01E{episode:02}.mkv', 'episodes': [episode]}
+            for episode in (1, 2, 3)
+        ]
+        self.job = {
+            'id': 'internal-task-id', 'media_id': '123', 'title': 'Example', 'season': 1,
+            'state': 'pending', 'origin': 'subscribe', 'files': self.files, 'manifest': [],
+            'message': '待检查', 'updated_at': 1, 'transitions': [
+                {'state': 'simulated', 'message': '试运行通过，内部预览与核验记录'},
+            ],
+        }
+
+    def report(self, **changes):
+        job = copy.deepcopy(self.job)
+        job.update(changes)
+        return ui.page([job], '', enabled=True)
+
+    def manifest(self, complete=0):
+        return [dict(item, target='/cloud/' + item['source'].rsplit('/', 1)[-1], verified=index < complete)
+                for index, item in enumerate(self.files)]
+
+    def test_waiting_task_counts_local_files_before_manifest_exists(self):
+        text = visible_text(self.report(state='waiting_stability', message='等待相同季集数据的第二次复查，间隔至少24小时'))
+        self.assertIn('本地3个视频', text)
+        self.assertIn('间隔至少24小时', text)
+        self.assertNotIn('0/0', text)
+        self.assertNotIn('/library/', text)
+        self.assertNotIn('internal-task-id', text)
+        self.assertIn('Example.S01E01.mkv', text)
+
+    def test_all_states_are_read_only_without_internal_steps(self):
+        for state in ('pending', 'checking', 'waiting_metadata', 'waiting_complete', 'waiting_stability',
+                      'simulated', 'transferring', 'verifying', 'completed', 'failed', 'paused'):
+            with self.subTest(state=state):
+                report = self.report(state=state, message='必要的等待或失败原因')
+                self.assertFalse(any(node.get('component') == 'VBtn' or node.get('events') for node in nodes(report)))
+                text = visible_text(report)
+                for internal in ('等待预览', '待核验', '试运行', '最近处理记录', '确认完结（', '0/0'):
+                    self.assertNotIn(internal, text)
+
+    def test_active_file_is_distinct_from_completed_and_queued_files(self):
+        report = self.report(state='transferring', manifest=self.manifest(1), current_source=self.files[1]['source'])
+        self.assertIn('上传中 · 已完成1/3个视频', visible_text(report))
+        cells = [node['text'] for node in nodes(report) if node.get('component') == 'td']
+        self.assertEqual(cells, ['Example.S01E01.mkv', '1', '已上传',
+                                 'Example.S01E02.mkv', '2', '上传中',
+                                 'Example.S01E03.mkv', '3', '等待上传'])
+
+    def test_confirming_result_stays_in_upload_progress(self):
+        report = self.report(state='verifying', manifest=self.manifest(1), current_source=self.files[1]['source'],
+                             message='核验第2/3个视频')
+        text = visible_text(report)
+        self.assertIn('上传中 · 已完成1/3个视频', text)
+        self.assertIn('确认上传结果', text)
+        self.assertNotIn('核验', text)
+
+    def test_completed_progress_distinguishes_existing_cloud_file(self):
+        manifest = self.manifest(3)
+        manifest[0]['skipped_existing'] = True
+        report = self.report(state='completed', manifest=manifest, message='3个视频已核验，本地文件保留')
+        text = visible_text(report)
+        self.assertIn('上传完成 · 已完成3/3个视频', text)
+        self.assertIn('115已存在', text)
+        self.assertEqual(sum(node.get('text') == '已上传' for node in nodes(report)), 2)
+        self.assertNotIn('核验', text)
+
+    def test_partial_failure_keeps_completed_count_and_failure_reason(self):
+        report = self.report(state='failed', manifest=self.manifest(1), message='115连接失败')
+        text = visible_text(report)
+        self.assertIn('上传失败，等待重试 · 已完成1/3个视频', text)
+        self.assertIn('115连接失败', text)
+        self.assertEqual(sum(node.get('text') == '未完成' for node in nodes(report)), 2)
+
+    def test_paused_history_is_disabled_not_retry_exhausted(self):
+        text = visible_text(self.report(state='paused', origin='history', message='全库历史扫描任务已停用'))
+        self.assertIn('已停用 · 本地3个视频', text)
+        self.assertNotIn('重试次数', text)
+        paused = visible_text(self.report(state='paused', message='115连接失败'))
+        self.assertIn('重试次数已用完', paused)
+        self.assertIn('115连接失败', paused)
+
+    def test_empty_task_avoids_zero_denominator_and_empty_table(self):
+        report = self.report(files=[], manifest=[])
+        text = visible_text(report)
+        self.assertIn('尚未发现本地视频', text)
+        self.assertNotIn('0/0', text)
+        self.assertFalse(any(node.get('component') == 'VTable' for node in nodes(report)))
+
+    def test_manifest_is_the_upload_progress_source(self):
+        report = self.report(state='transferring', files=self.files[:1], manifest=self.manifest(1))
+        self.assertIn('已完成1/3个视频', visible_text(report))
+
+    def test_rechecking_uses_current_files_instead_of_old_completed_manifest(self):
+        stale = [{'source': '/library/Old.S01E01.mkv', 'episodes': [1], 'verified': True}]
+        for state in ('pending', 'checking', 'waiting_metadata', 'waiting_complete', 'waiting_stability', 'simulated'):
+            with self.subTest(state=state):
+                report = self.report(state=state, files=self.files, manifest=stale, message='等待本季正确集数')
+                text = visible_text(report)
+                self.assertIn('本地3个视频', text)
+                self.assertIn('Example.S01E03.mkv', text)
+                self.assertNotIn('Old.S01E01.mkv', text)
+                self.assertNotIn('已上传', text)
+                self.assertNotIn('1/1', text)
+                self.assertNotIn('已完成', text)
+        self.assertTrue(stale[0]['verified'])
+
+    def test_rechecking_without_local_files_does_not_fall_back_to_old_manifest(self):
+        report = self.report(state='checking', files=[], manifest=self.manifest(3))
+        text = visible_text(report)
+        self.assertIn('尚未发现本地视频', text)
+        self.assertNotIn('已上传', text)
+        self.assertNotIn('3/3', text)
+
+    def test_windows_file_paths_are_displayed_as_names(self):
+        report = self.report(files=[{'source': r'D:\Library\Example\S01E01.mkv', 'episodes': [1]}])
+        text = visible_text(report)
+        self.assertIn('S01E01.mkv', text)
+        self.assertNotIn('Library', text)
+
+    def test_pending_subscriptions_show_waiting_reason_without_internal_ids(self):
+        report = ui.page([], '', [{'title': 'Example', 'season': 1, 'media_id': '987654'}], enabled=True)
+        text = visible_text(report)
+        self.assertIn('等待本地整理完成', text)
+        self.assertIn('Example · 第1季', text)
+        self.assertNotIn('987654', text)
+
+    def test_settings_remove_dry_run_but_keep_existing_completion_rules(self):
+        job = dict(self.job, state='simulated')
+        form, defaults = ui.form([], [job], '')
+        self.assertNotIn('dry_run', defaults)
+        self.assertEqual(defaults['wait_days'], 3)
+        self.assertFalse(any(node.get('props', {}).get('model') == 'dry_run' for node in nodes(form)))
+        self.assertNotIn('试运行', str(form))
+        self.assertIn('24小时', visible_text(form))
+
+
+if __name__ == '__main__':
+    unittest.main()

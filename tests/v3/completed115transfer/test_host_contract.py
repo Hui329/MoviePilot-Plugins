@@ -42,6 +42,23 @@ class NativeChain:
 
 
 class HostContract(unittest.TestCase):
+    source = {'source': str(Path('/library/Example/Season 01/S01E01.mkv'))}
+
+    @classmethod
+    def preview_item(cls, name='S01E01.mkv', **updates):
+        return dict({
+            'success': True,
+            'source': str(Path(cls.source['source']).with_name(name)),
+            'source_storage': 'local',
+            'target': '/cloud/Example/Season 01/' + name,
+            'season': 1,
+            'episode': 1,
+        }, **updates)
+
+    def preview_result(self, result, success=True):
+        with patch.object(Gateway, '_transfer', return_value=(success, result)):
+            return Gateway.preview(self.source, '123', 1, {}, True, lambda: True)
+
     def test_actual_adapter_uses_internal_copy_and_never_reorganizes(self):
         NativeChain.calls.clear()
         replacements = {
@@ -74,6 +91,75 @@ class HostContract(unittest.TestCase):
             self.assertTrue(call['force'])  # Per-source native history must not suppress another target.
             self.assertEqual(call['media_source'], 'themoviedb')
             self.assertEqual(call['media_id'], '123')
+            self.assertTrue(call['sync_extra_files'])
+            self.assertTrue(call['continue_callback']())
+
+    def test_target_directory_forces_copy_without_overwriting(self):
+        native = {'name': '115', 'library_path': '/cloud', 'library_storage': 'u115',
+                  'transfer_type': 'move', 'overwrite_mode': 'always'}
+        from support import logic
+        target = Gateway.target_directory(logic.directory_key(native), [native])
+        self.assertEqual(target['transfer_type'], 'copy')
+        self.assertEqual(target['overwrite_mode'], 'never')
+        self.assertEqual(native['transfer_type'], 'move')
+        self.assertEqual(native['overwrite_mode'], 'always')
+
+    def test_preview_returns_requested_video_among_successful_sidecars(self):
+        video = self.preview_item()
+        items = [self.preview_item('S01E01.zh.srt'), video,
+                 self.preview_item('S01E01.ac3'), self.preview_item('poster.jpg')]
+        self.assertIs(self.preview_result({'items': items}), video)
+
+    def test_preview_accepts_skipped_sidecars_and_existing_main_video(self):
+        for skipped in ('main', 'sidecar'):
+            for overall_success in (True, False):
+                with self.subTest(skipped=skipped, overall_success=overall_success):
+                    video = self.preview_item()
+                    subtitle = self.preview_item('S01E01.zh.srt')
+                    item = video if skipped == 'main' else subtitle
+                    item.update(success=False, overwrite_skipped=True, message='目标文件已存在')
+                    self.assertIs(self.preview_result({'items': [subtitle, video]}, overall_success), video)
+
+    def test_preview_rejects_absent_or_duplicate_requested_video(self):
+        for items in ([], [self.preview_item('S01E01.zh.srt')],
+                      [self.preview_item(), self.preview_item()]):
+            with self.subTest(items=items):
+                with self.assertRaisesRegex(RuntimeError, '未包含本次视频'):
+                    self.preview_result({'items': items})
+
+    def test_preview_requires_exact_source_not_only_the_filename(self):
+        wrong = self.preview_item(source=str(Path('/other/Season 01/S01E01.mkv')))
+        with self.assertRaisesRegex(RuntimeError, '未包含本次视频'):
+            self.preview_result({'items': [wrong]})
+
+    def test_preview_rejects_other_videos_even_when_skipped(self):
+        for name in ('S01E02.mkv', 'S01E02.MP4'):
+            for skipped in (True, False):
+                with self.subTest(name=name, skipped=skipped):
+                    extra = self.preview_item(name, success=not skipped, overwrite_skipped=skipped)
+                    with self.assertRaisesRegex(RuntimeError, '包含其他视频'):
+                        self.preview_result({'items': [self.preview_item(), extra]})
+
+    def test_preview_rejects_failed_main_or_sidecar_despite_other_skips(self):
+        for failed_name in ('S01E01.mkv', 'S01E01.zh.srt'):
+            for overall_success in (True, False):
+                with self.subTest(failed=failed_name, overall_success=overall_success):
+                    items = [self.preview_item(), self.preview_item('S01E01.zh.srt'),
+                             self.preview_item('poster.jpg', success=False, overwrite_skipped=True)]
+                    failed = next(item for item in items if Path(item['source']).name == failed_name)
+                    failed.update(success=False, message='存储查询失败')
+                    with self.assertRaisesRegex(RuntimeError, '存储查询失败'):
+                        self.preview_result({'items': items}, overall_success)
+
+    def test_preview_requires_successful_native_summary_without_skips(self):
+        with self.assertRaisesRegex(RuntimeError, '整理已取消'):
+            self.preview_result({'items': [self.preview_item()], 'message': '整理已取消'}, False)
+
+    def test_preview_rejects_non_preview_native_results(self):
+        for result in (None, '', '识别失败', {}):
+            with self.subTest(result=result):
+                with self.assertRaises(RuntimeError):
+                    self.preview_result(result, False)
 
     def test_downloaded_current_v3_signature_accepts_all_adapter_keywords(self):
         contract = ROOT / '_reference/app/chain/transfer/workflow.py'

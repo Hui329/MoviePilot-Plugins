@@ -48,7 +48,7 @@ class Workflow(unittest.TestCase):
         self.gateway = FakeGateway([self.local, self.target], rows,
             [{'season_number': 1, 'episode_count': 3}],
             [{'season_number': 1, 'episode_number': e, 'air_date': '2000-01-01'} for e in (1, 2, 3)])
-        self.config = {'enabled': True, 'dry_run': False, 'source_directories': [logic.directory_key(self.local)],
+        self.config = {'enabled': True, 'source_directories': [logic.directory_key(self.local)],
                        'target_directory': logic.directory_key(self.target), 'notify': False}
         self.plugin = Plugin()
         self.plugin._gateway = self.gateway
@@ -78,13 +78,54 @@ class Workflow(unittest.TestCase):
             self.assertTrue(source.exists() and link.exists())
             self.assertTrue(os.path.samefile(source, link))
 
-    def test_dry_run_never_uploads_and_manual_does_not_override_it(self):
+    def test_legacy_dry_run_config_migrates_to_automatic_upload(self):
         self.plugin.init_plugin(dict(self.config, dry_run=True))
-        job = self.manual()
-        self.assertEqual(job['state'], 'simulated')
-        self.assertEqual(len(job['manifest']), 3)
+        self.assertNotIn('dry_run', self.plugin._config)
+        self.assertNotIn('dry_run', self.plugin.saved_config)
+        key = self.discover()
+        job = self.plugin._jobs[key]
+        self.assertEqual(job['state'], 'waiting_stability')
         self.assertFalse(self.gateway.copied)
+        job['observation']['first_seen'] -= 24 * 3600
+        job['next_run'] = 0
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'completed')
+        self.assertFalse(job['manual'])
+        self.assertEqual(len(self.gateway.copied), 3)
         self.assertEqual(self.gateway.history_queries, ['123', '123'])
+
+    def test_legacy_removed_flag_value_is_ignored(self):
+        self.plugin.init_plugin(dict(self.config, dry_run='false'))
+        self.assertTrue(self.plugin.get_state(), self.plugin._error)
+        self.assertNotIn('dry_run', self.plugin.saved_config)
+
+    def test_simulated_subscription_recovers_and_rechecks_before_upload(self):
+        key = self.discover()
+        legacy_job = copy.deepcopy(self.plugin._jobs[key])
+        legacy_job.update(state='simulated', current_source='stale-source',
+                          manifest=[{'source': 'stale-source', 'verified': True}])
+        legacy_job['observation']['first_seen'] -= 24 * 3600
+        self.plugin.save_data('state', {'schema_version': 1, 'jobs': {key: legacy_job}})
+        self.plugin.stop_service()
+        restored = Plugin()
+        restored._gateway = self.gateway
+        restored.init_plugin(dict(self.config, dry_run=True))
+        self.assertEqual(restored._jobs[key]['state'], 'pending')
+        self.assertEqual(restored._jobs[key]['current_source'], '')
+        self.assertNotIn('dry_run', restored.saved_config)
+        self.gateway.seasons[0]['episode_count'] = 99
+        restored.run_cycle()
+        self.assertEqual(restored._jobs[key]['state'], 'waiting_metadata')
+        self.assertFalse(self.gateway.previewed or self.gateway.copied)
+        self.gateway.seasons[0]['episode_count'] = 3
+        restored._jobs[key]['next_run'] = 0
+        restored.run_cycle()
+        recovered = restored._jobs[key]
+        self.assertEqual(recovered['state'], 'completed')
+        self.assertFalse(recovered['manual'])
+        self.assertEqual(len(self.gateway.previewed), 3)
+        self.assertEqual(len(self.gateway.copied), 3)
+        self.assertTrue(all(item['verified'] for item in recovered['manifest']))
 
     def test_99_metadata_waits_but_manual_override_works(self):
         self.gateway.seasons[0]['episode_count'] = 99
@@ -94,7 +135,9 @@ class Workflow(unittest.TestCase):
         self.plugin.run_cycle()
         self.assertEqual(self.plugin._jobs[key]['state'], 'completed')
 
-    def test_automatic_requires_stability_before_copy(self):
+    def test_default_automatic_flow_requires_stability_then_uploads(self):
+        self.assertNotIn('dry_run', self.config)
+        self.assertNotIn('dry_run', self.plugin._config)
         key = self.discover()
         job = self.plugin._jobs[key]
         self.assertEqual(job['state'], 'waiting_stability')
@@ -103,6 +146,22 @@ class Workflow(unittest.TestCase):
         job['next_run'] = 0
         self.plugin.run_cycle()
         self.assertEqual(job['state'], 'completed')
+        self.assertFalse(job['manual'])
+        self.assertEqual(len(self.gateway.copied), 3)
+        self.assertTrue(all(item['verified'] for item in job['manifest']))
+
+    def test_progress_is_persisted_before_each_copy(self):
+        progress = []
+        def capture(item):
+            current = next(iter(self.plugin.get_data('state')['jobs'].values()))
+            progress.append((current['state'], current['current_source'],
+                             current['current_index'], current['current_total']))
+        self.gateway.on_copy = capture
+        job = self.manual()
+        self.assertEqual(progress, [('transferring', str(link), index, 3)
+                                   for index, (_, link) in enumerate(self.paths, 1)])
+        self.assertEqual(job['state'], 'completed')
+        self.assertEqual(job['current_source'], '')
 
     def test_existing_size_matches_skip_but_are_rechecked(self):
         for _, link in self.paths:
@@ -230,6 +289,23 @@ class Workflow(unittest.TestCase):
         self.assertEqual(restored._jobs[key]['origin'], 'subscribe')
         self.assertEqual(self.gateway.history_queries, ['123'])
 
+    def test_legacy_simulated_history_job_is_not_readmitted_by_migration(self):
+        key = logic.job_key('123', 1, logic.directory_key(self.local))
+        legacy_job = {'id': key, 'media_id': '123', 'season': 1,
+            'source_key': logic.directory_key(self.local), 'title': 'Example', 'origin': 'history',
+            'state': 'simulated', 'attempts': 0, 'next_run': 0}
+        self.plugin.save_data('state', {'schema_version': 1, 'jobs': {key: legacy_job}})
+        self.plugin.stop_service()
+        restored = Plugin()
+        restored._gateway = self.gateway
+        restored.init_plugin(dict(self.config, dry_run=True))
+        restored.run_cycle()
+        self.assertEqual(restored._jobs[key]['state'], 'paused')
+        self.assertEqual(restored._jobs[key]['origin'], 'history')
+        self.assertFalse(self.gateway.history_queries or self.gateway.previewed or self.gateway.copied)
+        self.assertFalse(restored.api_confirm({'job_id': key, 'confirm': True})['success'])
+        self.assertEqual(restored.api_retry({'job_id': key})['data']['reset'], 0)
+
     def test_non_tmdb_and_special_subscription_events_are_ignored(self):
         for source, season in [('bangumi', 1), ('themoviedb', 0)]:
             self.plugin.on_subscribe_complete(Event({'subscribe_info': {'media_source': source,
@@ -297,9 +373,26 @@ class Workflow(unittest.TestCase):
     def test_future_state_version_is_preserved_without_execution(self):
         saved = {'schema_version': 999, 'jobs': {'future': {'custom': 'data'}}}
         self.plugin.save_data('state', saved)
-        self.plugin.init_plugin(self.config)
+        self.plugin.init_plugin(dict(self.config, dry_run=True))
         self.assertFalse(self.plugin.get_state())
         self.assertEqual(self.plugin.get_data('state'), saved)
+        self.plugin.run_cycle()
+        self.assertFalse(self.gateway.history_queries or self.gateway.previewed or self.gateway.copied)
+
+    def test_disabled_plugin_keeps_pending_job_without_uploading(self):
+        key = self.discover()
+        self.plugin._jobs[key]['observation']['first_seen'] -= 24 * 3600
+        self.plugin._jobs[key]['next_run'] = 0
+        self.plugin._persist()
+        before = self.plugin.get_data('state')
+        self.plugin.init_plugin(dict(self.config, enabled=False, dry_run=True))
+        self.plugin.run_cycle()
+        self.assertFalse(self.plugin.get_state())
+        self.assertFalse(self.gateway.previewed or self.gateway.copied)
+        self.assertEqual(self.plugin.get_data('state'), before)
+        self.assertFalse(self.plugin.api_scan()['success'])
+        self.assertFalse(self.plugin.api_confirm({'job_id': key, 'confirm': True})['success'])
+        self.assertFalse(self.plugin.api_retry({'job_id': key})['success'])
 
     def test_subscription_without_local_history_remains_visible(self):
         self.gateway.rows = []
@@ -311,14 +404,21 @@ class Workflow(unittest.TestCase):
         self.assertFalse(self.gateway.copied)
 
     def test_corrupt_boolean_does_not_enable_upload(self):
-        self.plugin.init_plugin(dict(self.config, dry_run='false'))
-        self.assertFalse(self.plugin.get_state())
+        for key in ('enabled', 'include_sidecar'):
+            with self.subTest(key=key):
+                self.plugin.init_plugin(dict(self.config, **{key: 'false'}))
+                self.assertFalse(self.plugin.get_state())
+                self.plugin.run_cycle()
+                self.assertFalse(self.gateway.copied)
 
     def test_ui_and_post_only_mutations(self):
         self.discover()
         form, defaults = self.plugin.get_form()
-        self.assertTrue(form and defaults['dry_run'])
+        self.assertTrue(form)
+        self.assertNotIn('dry_run', defaults)
+        self.assertNotIn('dry_run', self.plugin.api_records()['data'])
         self.assertTrue(self.plugin.get_page())
+        self.assertFalse(buttons(self.plugin.get_page()))
         for api in self.plugin.get_api():
             self.assertEqual(api['auth'], 'bear')
             self.assertIn('response_model', api)
@@ -341,34 +441,28 @@ class Workflow(unittest.TestCase):
             self.assertIsInstance(response['message'], str)
             self.assertIsInstance(response['data'], dict)
 
-    def test_page_buttons_match_job_state_and_drive_the_api(self):
+    def test_failed_page_is_read_only_and_direct_retry_api_remains_available(self):
         self.gateway.query_error = True
         job = self.manual()
         self.assertEqual(job['state'], 'failed')
-        found = dict(buttons(self.plugin.get_page()))
-        self.assertEqual(set(found), {'立即检查', '重试全部失败任务', '重试此任务', '确认完结（按TMDB集数）'})
-        for click in found.values():
-            self.assertEqual(click['method'], 'post')
-            self.assertTrue(click['api'].startswith('plugin/Completed115Transfer/'))
-        self.assertEqual(found['重试此任务']['params'], {'job_id': job['id']})
-        self.assertEqual(found['确认完结（按TMDB集数）']['params'],
-                         {'job_id': job['id'], 'confirm': True, 'total_episodes': 0})
-        # Simulate the host posting the button's params to the named endpoint.
+        self.assertFalse(buttons(self.plugin.get_page()))
         self.gateway.query_error = False
-        click = found['重试此任务']
-        endpoint = {api['path']: api['endpoint'] for api in self.plugin.get_api()}['/' + click['api'].rsplit('/', 1)[1]]
-        self.assertTrue(endpoint(click['params'])['success'])
+        endpoint = {api['path']: api['endpoint'] for api in self.plugin.get_api()}['/retry']
+        response = endpoint({'job_id': job['id']})
+        self.assertTrue(response['success'])
+        self.assertEqual(response['data']['reset'], 1)
         self.plugin.run_cycle()
         self.assertEqual(job['state'], 'completed')
-        self.assertEqual([text for text, _ in buttons(self.plugin.get_page())], ['立即检查'])
+        self.assertFalse(buttons(self.plugin.get_page()))
         self.plugin.stop_service()
         self.assertFalse(buttons(self.plugin.get_page()))
 
-    def test_page_confirm_button_admits_waiting_job(self):
+    def test_waiting_page_is_read_only_and_direct_confirm_api_remains_available(self):
         key = self.discover()
         self.assertEqual(self.plugin._jobs[key]['state'], 'waiting_stability')
-        click = dict(buttons(self.plugin.get_page()))['确认完结（按TMDB集数）']
-        self.assertTrue(self.plugin.api_confirm(click['params'])['success'])
+        self.assertFalse(buttons(self.plugin.get_page()))
+        endpoint = {api['path']: api['endpoint'] for api in self.plugin.get_api()}['/confirm']
+        self.assertTrue(endpoint({'job_id': key, 'confirm': True, 'total_episodes': 0})['success'])
         self.plugin.run_cycle()
         self.assertEqual(self.plugin._jobs[key]['state'], 'completed')
 

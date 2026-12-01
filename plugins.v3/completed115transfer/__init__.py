@@ -26,9 +26,9 @@ class Completed115Transfer(_PluginBase):
     """Persistent per-season tasks, with conservative automatic admission and manual override."""
 
     plugin_name = '完结剧集转存115'
-    plugin_desc = '只检查已完成订阅的电视剧；某季集数齐全并稳定后复制到115，保留本地文件。'
+    plugin_desc = '只处理启用后新完成的电视剧订阅；本季完结且集数齐全后自动上传115，保留本地文件。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.1.2'
+    plugin_version = '0.1.3'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100
@@ -57,7 +57,10 @@ class Completed115Transfer(_PluginBase):
         # Ignore the removed legacy switch so stale configs cannot turn broad
         # library discovery back on.
         result.pop('scan_history', None)
-        for key in ('enabled', 'dry_run', 'watch_subscriptions', 'include_sidecar',
+        # Upload is automatic after admission. Retire the old preview-only flag
+        # even when an older MP configuration still supplies it.
+        result.pop('dry_run', None)
+        for key in ('enabled', 'watch_subscriptions', 'include_sidecar',
                     'notify', 'onlyonce', 'retry_failed', 'manual_confirm'):
             if not isinstance(result[key], bool):
                 raise ValueError(f'{key}必须为布尔值，请重新保存插件配置')
@@ -98,18 +101,19 @@ class Completed115Transfer(_PluginBase):
                     if job.get('origin') == 'history':
                         job.update(state='paused', next_run=0,
                                    message='全库历史扫描任务已停用；只处理电视剧订阅完成事件')
-                    elif job['state'] in BUSY_STATES or (job['state'] == 'simulated' and not normalized['dry_run']):
-                        job.update(state='pending', message='重载后重新检查本地及115，不直接信任旧核验状态', next_run=0)
+                    elif job['state'] in BUSY_STATES or job['state'] == 'simulated':
+                        job.update(state='pending', message='正在恢复任务，检查完结条件后自动上传',
+                                   next_run=0, current_source='')
             actions = {key: normalized.get(key) for key in ('onlyonce', 'retry_failed', 'manual_confirm')}
             normalized.update(onlyonce=False, retry_failed=False, manual_confirm=False)
-            if any(actions.values()):
+            if any(actions.values()) or 'dry_run' in (config or {}):
                 self.update_config(normalized)
             if not normalized['enabled']:
                 return
             self._gateway.check_contracts()
             directories = self._gateway.directories()
             if not normalized['source_directories']:
-                raise ValueError('请先选择要扫描的本地媒体库')
+                raise ValueError('请先选择订阅电视剧所在的本地媒体库')
             for key in normalized['source_directories']:
                 self._gateway.source_directory(key, directories)
                 self._gateway.target_directory(normalized.get(f'target_{key}') or normalized['target_directory'], directories)
@@ -216,7 +220,7 @@ class Completed115Transfer(_PluginBase):
         with self._state_lock:
             return self._response(True, '', {'jobs': copy.deepcopy(list(self._jobs.values())),
                     'pending_subscriptions': copy.deepcopy(list(self._events.values())),
-                    'enabled': self._enabled, 'dry_run': self._config['dry_run'], 'error': self._error})
+                    'enabled': self._enabled, 'error': self._error})
 
     def api_scan(self) -> dict:
         """Wake pending subscription candidates without scanning unrelated history."""
@@ -244,7 +248,7 @@ class Completed115Transfer(_PluginBase):
             job.update(manual=True, manual_total=total, state='pending', attempts=0, next_run=0,
                        message='用户已确认本季完结，准备按清单检查', updated_at=time.time())
             self._persist()
-        return self._response(True, '已确认；试运行开关仍然有效', {'job_id': job_id})
+        return self._response(True, '已确认，文件检查通过后自动上传', {'job_id': job_id})
 
     def api_confirm(self, payload: dict) -> dict:
         """Require explicit confirmation and validate the optional human episode count."""
@@ -462,7 +466,8 @@ class Completed115Transfer(_PluginBase):
         key, now = job['id'], time.time()
         active = lambda: self._active(token)
         try:
-            self._update_job(key, token, state='checking', message='正在核对本地集号和TMDB')
+            self._update_job(key, token, state='checking', message='正在判断本季是否完结及本地集数是否齐全',
+                             current_source='')
             source = self._gateway.source_directory(job['source_key'], directories)
             target = self._gateway.target_directory(cfg.get(f"target_{job['source_key']}") or cfg['target_directory'], directories)
             relevant = [h for h in histories if self._gateway.identity(h) == ('themoviedb', job['media_id'])]
@@ -496,14 +501,14 @@ class Completed115Transfer(_PluginBase):
                 manifest.append(dict(item, target=destination, size=item['signature']['size'], verified=False))
             self._update_job(key, token, manifest=manifest, target_key=directory_key(target),
                              target_config_fingerprint=fingerprint(target), required_episodes=snapshot['required'])
-            if cfg['dry_run']:
-                self._update_job(key, token, state='simulated', message=f'试运行通过：{len(manifest)}个视频，未上传',
-                                 next_run=now + cfg['check_interval_minutes'] * 60)
-                return
-            self._update_job(key, token, state='transferring', message='执行MP原生复制整理')
+            self._update_job(key, token, state='transferring', message='本季已满足完结条件，开始自动上传',
+                             current_total=len(manifest))
             for index, item in enumerate(manifest):
                 if not active():
                     raise Cancelled()
+                self._update_job(key, token, state='transferring',
+                                 message=f'正在处理第{index + 1}/{len(manifest)}个视频',
+                                 current_source=item['source'], current_index=index + 1)
                 self._assert_source(item, source['library_path'])
                 existing = self._gateway.remote_item(item['target'])
                 if existing is not None:
@@ -515,27 +520,28 @@ class Completed115Transfer(_PluginBase):
                     if not active():
                         raise Cancelled()
                     self._assert_source(item, source['library_path'])
-                self._update_job(key, token, state='verifying', message=f'核验第{index + 1}/{len(manifest)}个视频')
+                self._update_job(key, token, state='verifying', message=f'正在确认第{index + 1}/{len(manifest)}个视频的上传结果')
                 remote = self._gateway.remote_item(item['target'])
                 if not self._gateway.matches(remote, item['target'], item['size']):
                     raise RuntimeError(f"115文件未完整确认：{item['target']}")
                 item.update(verified=True, remote_file_id=value(remote, 'fileid'), verified_at=time.time())
                 self._update_job(key, token, manifest=manifest, state='transferring',
-                                 message=f'已核验{index + 1}/{len(manifest)}个视频')
-            self._update_job(key, token, state='completed', message=f'{len(manifest)}个视频已核验，本地文件保留',
-                             completed_at=time.time(), next_run=0)
+                                 message=f'已完成{index + 1}/{len(manifest)}个视频', current_source='')
+            self._update_job(key, token, state='completed', message=f'{len(manifest)}个视频已上传至115，本地文件保留',
+                             completed_at=time.time(), next_run=0, current_source='')
             self._notify(job, cfg, f'转存完成：{len(manifest)}个视频，源文件及本地库均保留')
         except Cancelled:
             return
         except Deferred as exc:
-            self._update_job(key, token, state=exc.state, message=str(exc), next_run=now + cfg['check_interval_minutes'] * 60)
+            self._update_job(key, token, state=exc.state, message=str(exc), current_source='',
+                             next_run=now + cfg['check_interval_minutes'] * 60)
         except Exception as exc:
             if not active():
                 return
             attempts = job.get('attempts', 0) + 1
             paused = attempts > cfg['max_retries']
             self._update_job(key, token, state='paused' if paused else 'failed', attempts=attempts,
-                message=str(exc), next_run=now + cfg['retry_interval_minutes'] * 60)
+                message=str(exc), current_source='', next_run=now + cfg['retry_interval_minutes'] * 60)
             logger.error(f"完结剧集转存115：{job['title']} 第{job['season']}季失败：{exc}")
             if attempts == 1 or paused:
                 self._notify(job, cfg, f'转存失败，本地文件保留：{exc}')

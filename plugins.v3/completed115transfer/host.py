@@ -5,7 +5,7 @@ import inspect
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .logic import directory_key, plain, value
+from .logic import VIDEO_EXTENSIONS, directory_key, plain, value
 
 
 class MoviePilotGateway:
@@ -110,12 +110,38 @@ class MoviePilotGateway:
 
     @classmethod
     def preview(cls, source: dict, media_id: str, season: int, target: dict, include_sidecar: bool, active) -> dict:
-        """Require exactly one native preview entry for each selected video."""
+        """Return the native preview entry for this video; allow only sidecars beside it.
+
+        For a single video MP also plans same-name subtitles/audio and, with extra-file
+        sync on, standard cover images from the same folder, so the preview may hold
+        several entries. Any other video, or any failed entry, still stops the task.
+        """
         success, result = cls._transfer(source, media_id, season, target, True, include_sidecar, active)
-        items = result.get('items', []) if isinstance(result, dict) else []
-        if len(items) != 1 or (not success and not items[0].get('overwrite_skipped')):
-            raise RuntimeError(str(result.get('message') if isinstance(result, dict) else result) or 'MP整理预览失败或包含意外文件')
-        return items[0]
+        if not isinstance(result, dict):
+            raise RuntimeError(f'MP整理预览失败：{result or "未返回预览结果"}')
+        items = [item for item in result.get('items') or [] if isinstance(item, dict)]
+        expected = Path(source['source'])
+        main = [item for item in items if Path(str(item.get('source') or '')) == expected]
+        others = [item for item in items if not any(item is m for m in main)]
+        if len(main) != 1:
+            raise RuntimeError(f'MP整理预览未包含本次视频（共{len(items)}条：{cls._names(items)}）'
+                               + (f'：{result["message"]}' if result.get('message') else ''))
+        videos = [item for item in others if Path(str(item.get('source') or '')).suffix.lower() in VIDEO_EXTENSIONS]
+        if videos:
+            raise RuntimeError(f'MP整理预览包含其他视频，已停止：{cls._names(videos)}')
+        failed = [item for item in items if not item.get('success') and not item.get('overwrite_skipped')]
+        if failed:
+            raise RuntimeError('MP整理预览失败：' + '；'.join(
+                f"{Path(str(item.get('source') or '')).name} {item.get('message') or '未知原因'}" for item in failed[:3]))
+        if not success and not any(item.get('overwrite_skipped') for item in items):
+            raise RuntimeError(f'MP整理预览失败：{result.get("message") or "未确认成功"}')
+        return main[0]
+
+    @staticmethod
+    def _names(items: list[dict]) -> str:
+        """Short file-name list for logs; full paths stay in the task manifest."""
+        names = [Path(str(item.get('source') or '?')).name for item in items[:5]]
+        return '、'.join(names) + ('等' if len(items) > 5 else '') if names else '无'
 
     @classmethod
     def copy(cls, source: dict, media_id: str, season: int, target: dict, include_sidecar: bool, active) -> None:
