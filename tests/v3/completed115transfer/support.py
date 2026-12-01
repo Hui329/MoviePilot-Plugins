@@ -40,6 +40,9 @@ class PluginBase:
         self.saved_config = copy.deepcopy(config)
         return True
 
+    def get_config(self, plugin_id=None):
+        return {'enabled': True, 'cms_domain': 'test-only', 'cms_api_token': 'test-only'}
+
     def post_message(self, **message):
         self.messages.append(message)
 
@@ -119,6 +122,12 @@ class FakeGateway:
         self.query_error = False
         self.misidentify = False
         self.collision = False
+        self.torrents = {}
+        self.detached = []
+        self.detach_effective = True
+        self.exclusive_error = False
+        self.cms_jobs = []
+        self.cms_error = False
 
     def check_contracts(self):
         pass
@@ -157,3 +166,25 @@ class FakeGateway:
         if self.query_error:
             raise RuntimeError('115 authentication/query failure')
         return copy.deepcopy(self.remote.get(path))
+
+    def torrent_snapshot(self, name, torrent_hash):
+        return copy.deepcopy(self.torrents.get((name, torrent_hash), {'exists': False, 'binding': 'qb-config'}))
+
+    def detach_torrent(self, name, torrent_hash):
+        self.detached.append((name, torrent_hash))
+        if self.detach_effective:
+            self.torrents.pop((name, torrent_hash), None)
+
+    def ensure_cleanup_exclusive(self, plan):
+        if self.exclusive_error:
+            raise ValueError('存在其他做种任务引用本季文件')
+
+    def check_cms(self, config):
+        if self.cms_error:
+            raise RuntimeError('CMS通知V3 unavailable')
+        return 'app.plugins.cmsnotify.CMSNotify.monitor'
+
+    def notify_cms(self, job, config):
+        self.check_cms(config)
+        assert all(x['verified'] for x in job['manifest'])
+        self.cms_jobs.append(job['id'])

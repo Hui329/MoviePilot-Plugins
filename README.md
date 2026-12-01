@@ -2,7 +2,7 @@
 
 MoviePilot V3 插件：只响应已完成订阅的电视剧；某一季播完、集数齐全且稳定后，使用MP原生存储接口仅上传视频到115。
 满足完结条件后自动上传，详情页只显示进度和结果。支持按本地库选择目标、自动重试和任务恢复。
-**不上传字幕、海报、NFO等附属文件，不触发刮削，后续交给CMS整理。保留本地文件，不处理STRM及清理。**
+**不上传字幕、海报、NFO等附属文件，不触发刮削。整季上传后可联动已有CMS通知V3；可选按季清理本地文件及做种任务，默认关闭清理。**
 
 配置和行为详见 [插件使用说明](plugins.v3/completed115transfer/README.md)。
 
@@ -14,6 +14,7 @@ plugins.v3/completed115transfer/
   __init__.py       # 生命周期、事件、任务状态、管理API
   host.py           # MP V3公开接口适配；原生路径预览与单视频上传
   logic.py          # 季集、路径、清单和完结复查规则
+  cleanup.py        # 精确按季清理、文件身份校验和中断恢复
   ui.py             # MP原生配置页和任务详情
   README.md
 tests/v3/completed115transfer/

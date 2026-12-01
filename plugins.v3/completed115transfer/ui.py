@@ -8,6 +8,8 @@ DEFAULTS = {
     'source_directories': [], 'target_directory': '', 'wait_days': 3,
     'check_interval_minutes': 60, 'retry_interval_minutes': 60, 'max_retries': 3,
     'notify': True, 'onlyonce': False, 'retry_failed': False,
+    'cleanup_after_upload': False,
+    'notify_cms': True,
     'manual_job': '', 'manual_total': 0, 'manual_confirm': False,
 }
 UPLOAD_STATES = frozenset({'transferring', 'verifying', 'completed', 'failed', 'paused'})
@@ -36,15 +38,20 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
         section('运行方式', [field('VSwitch', 'enabled', '启用插件'),
             field('VSwitch', 'watch_subscriptions', '监听新完成的电视剧订阅'),
             field('VSwitch', 'notify', '完成及失败通知'),
+            field('VSwitch', 'notify_cms', '整季上传后联动已配置的CMS通知V3'),
             {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
-             '仅上传视频文件，不上传字幕、海报、NFO等附属文件，也不刮削。后续由CMS自行整理。'}}]),
+             '仅上传视频文件，不上传字幕、海报、NFO，也不刮削。CMS联动沿用CMS通知V3的配置及等待机制；全部视频确认完整后通知。若启用清理，则等本季清理完成后再通知，不额外填写密钥。'}}]),
         section('目录管理', [field('VSelect', 'source_directories', '订阅电视剧所在的本地媒体库', items=sources, multiple=True, chips=True, **select_props),
             field('VSelect', 'target_directory', '默认115整理目标目录', items=targets, **select_props),
             {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
-             '目录来自MP「目录管理」。沿用目标目录的路径和命名规则，仅复制视频；不刮削、不删除本地文件、不覆盖同名冲突文件。'}}]),
+             '目录来自MP「目录管理」。沿用目标目录的路径和命名规则，仅上传视频；不刮削、不覆盖同名冲突文件。上传记录见本插件详情和插件日志，不写入MP整理历史。'}}]),
         section('按本地库指定115目标（可选）', [
             field('VSelect', f'target_{directory_key(d)}', f"{d.get('name') or d['library_path']} → 115（留空用默认）", items=targets, **select_props)
             for d in locals_]),
+        section('上传后清理本季', [
+            field('VSwitch', 'cleanup_after_upload', '整季上传确认完整后自动清理本季本地文件和做种任务'),
+            {'component': 'VAlert', 'props': {'type': 'warning', 'variant': 'tonal', 'text':
+             '默认关闭。仅对打开此开关后新收到的订阅完成事件生效，不追溯旧任务。清理本季媒体库视频、下载源、已关联硬链接和本季独立目录内的刮削文件，并移除对应做种任务。保留其他季及共用剧级资料；混合种子、未知路径、其他做种任务引用或文件变化时停止清理并显示原因。CMS自行接手STRM和Emby入库。'}}]),
         section('自动检查与重试', [
             {'component': 'VRow', 'props': {'class': 'mt-1'}, 'content': [
                 {'component': 'VCol', 'props': {'cols': 12, 'md': 6, 'class': 'py-3'}, 'content': [
@@ -59,16 +66,19 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
             ]},
             {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'class': 'mt-3', 'text':
              '自动转存还要求两次一致的TMDB季集数据，复查间隔至少24小时。TMDB未明确日期、集数不一致、缺集或特别篇均等待处理。'}}]),
-        section('完结数据修正（可选）', [
-            field('VSelect', 'manual_job', '选择订阅任务（等待本地整理记录后重新打开设置）', items=[
+        section('修正插件中等待处理的任务（可选）', [
+            field('VSelect', 'manual_job', '选择已进入插件且尚未上传完成的任务', items=[
                 {'title': f"{j['title']} · 第{j['season']}季 · {state_label(j)}", 'value': j['id']}
-                for j in jobs if j.get('origin') == 'subscribe' and j['state'] not in ('checking', 'transferring', 'verifying')], **select_props),
-            field('VTextField', 'manual_total', '正确总集数（0使用TMDB；数据错误时填写）', type='number', min=0, max=1000),
+                for j in jobs if j.get('origin') == 'subscribe' and j['state'] not in ('checking', 'transferring', 'verifying', 'completed')], **select_props),
+            field('VTextField', 'manual_total', '正确总集数（0使用TMDB；数据错误时填写）', type='number', min=0, max=1000,
+                  variant='outlined', **{'class': 'mt-3 mb-3'}),
             field('VSwitch', 'manual_confirm', '保存后确认本季完结并立即处理所选任务'),
             {'component': 'VAlert', 'props': {'type': 'warning', 'variant': 'tonal', 'text':
-             '仅在完结数据有误时使用。手动确认跳过播出日期、设置的等待天数及24小时复查；仍检查本地集号和115文件，符合条件后自动上传。'}}]),
-        section('立即操作（保存后执行，开关自动复位）', [field('VSwitch', 'onlyonce', '立即检查已完成订阅的电视剧'),
-            field('VSwitch', 'retry_failed', '重新尝试失败/暂停任务')]),
+             '只可修正已收到订阅完成事件并找到整理记录的任务，不能选择MP中尚未完成的订阅。手动确认跳过播出日期、等待天数及24小时复查；仍检查本地集号和115文件。正常自动运行无需使用。'}}]),
+        section('立即操作（保存后执行，开关自动复位）', [field('VSwitch', 'onlyonce', '立即检查插件中的待处理任务'),
+            field('VSwitch', 'retry_failed', '重新尝试上传、清理或CMS联动失败/暂停的任务'),
+            {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
+             '立即检查只唤醒插件已收到的订阅任务，不扫描历史、不跳过等待条件。重试只重置失败任务；上传已完成时只重试清理或CMS联动，不重新上传。'}}]),
     ]
     if error:
         controls.insert(0, {'component': 'VAlert', 'props': {'type': 'error', 'text': error}})
@@ -108,8 +118,8 @@ def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None 
          plugin_id: str = 'Completed115Transfer', enabled: bool = False) -> list[dict]:
     """Display automatic upload progress and outcomes without interactive task steps."""
     content = [{'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
-                '只处理插件启用后新完成的电视剧订阅。本季确认完结且本地视频齐全后仅上传视频至115，不刮削，保留本地文件。'
-                '重新打开详情可查看最新进度。'}}]
+                '只处理插件启用后新完成的电视剧订阅。本季确认完结且本地视频齐全后仅上传视频至115，不刮削。'
+                '上传记录在本插件及插件日志中，不写入MP整理历史。清理仅对已启用清理的新任务执行，重新打开详情可查看进度。'}}]
     if error:
         content.append({'component': 'VAlert', 'props': {'type': 'error', 'text': error}})
     if not enabled:
@@ -142,6 +152,21 @@ def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None 
             {'component': 'td', 'text': file_result(job, item)},
         ]} for item in items]
         details = [{'component': 'div', 'text': summary, 'props': {'class': 'mb-2'}}]
+        cleanup = job.get('cleanup') or {}
+        if job['state'] == 'completed':
+            cms = job.get('cms_notify') or {}
+            if cms:
+                details.append({'component': 'div', 'text': cms.get('message') or '等待CMS联动',
+                                'props': {'class': 'text-caption mb-2'}})
+            labels = {'pending': '等待本地清理', 'running': '本地清理中', 'completed': '本地清理完成',
+                      'failed': '上传完成，清理失败待重试', 'paused': '上传完成，清理已暂停', 'disabled': '本地文件保留'}
+            label = labels.get(cleanup.get('state'), '本地文件保留')
+            plan = cleanup.get('plan') or {}
+            files = plan.get('files') or []
+            progress = f" · 已清理{sum(x.get('state') == 'deleted' for x in files)}/{len(files)}个本地文件" if files else ''
+            details.append({'component': 'div', 'text': label + progress, 'props': {'class': 'mb-2'}})
+            if cleanup.get('message') and cleanup.get('state') != 'disabled':
+                details.append({'component': 'div', 'text': cleanup['message'], 'props': {'class': 'text-caption mb-2'}})
         if job.get('origin') == 'history':
             details.append({'component': 'div', 'text': '旧版全库扫描任务已停用，只处理启用后新完成的电视剧订阅。',
                             'props': {'class': 'text-caption mb-2'}})

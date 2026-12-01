@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import inspect
+import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .logic import Cancelled, VIDEO_EXTENSIONS, directory_key, plain, remote_path, value
+from .logic import Cancelled, VIDEO_EXTENSIONS, directory_key, fingerprint, plain, remote_path, value
 
 
 class MoviePilotGateway:
@@ -203,3 +204,149 @@ class MoviePilotGateway:
         return (PurePosixPath(actual) == PurePosixPath(target_path)
                 and PurePosixPath(actual).name == PurePosixPath(target_path).name
                 and isinstance(item.get('size'), int) and item['size'] == size and size > 0)
+
+    @staticmethod
+    def _download_service(name: str):
+        """Resolve only an explicitly named enabled qB/Transmission instance."""
+        from app.sdk.services import DownloaderHelper
+        service = DownloaderHelper().get_service(name=name)
+        if (not service or service.name != name or service.type not in ('qbittorrent', 'transmission')
+                or not service.instance or not service.config):
+            raise RuntimeError(f'下载器不存在、未启用或不支持安全清理：{name}')
+        for method in ('get_torrents', 'get_files', 'delete_torrents'):
+            if not callable(getattr(service.instance, method, None)):
+                raise RuntimeError(f'下载器缺少安全清理接口：{name}')
+        if not callable(getattr(service.module, 'normalize_return_path', None)):
+            raise RuntimeError('下载器缺少路径映射接口，已停止清理')
+        return service
+
+    @staticmethod
+    def _torrent_id(torrent) -> str:
+        return str(value(torrent, 'hash') or value(torrent, 'hashString')
+                   or value(torrent, 'hash_string') or '').lower()
+
+    @classmethod
+    def torrent_snapshot(cls, name: str, torrent_hash: str) -> dict:
+        """Read exact torrent identity and map every member into MP local paths."""
+        if not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', torrent_hash):
+            raise ValueError('拒绝不明确的下载任务标识')
+        service = cls._download_service(name)
+        binding = fingerprint([name, service.type, plain(service.config)])
+        torrents, error = service.instance.get_torrents(ids=torrent_hash)
+        if error or torrents is None:
+            raise RuntimeError(f'下载器查询失败，不能视为任务不存在：{name}')
+        if not torrents:
+            return {'exists': False, 'binding': binding}
+        if len(torrents) != 1 or cls._torrent_id(torrents[0]) != torrent_hash:
+            raise RuntimeError('下载器未返回唯一匹配的种子任务')
+        torrent = torrents[0]
+        save = str(value(torrent, 'save_path') or value(torrent, 'download_dir') or '')
+        if not Path(save).is_absolute() or '..' in Path(save).parts:
+            raise ValueError('下载器未返回绝对保存路径')
+
+        def mapped(path):
+            result = service.module.normalize_return_path(Path(path), downloader=name)
+            p = Path(result)
+            if not p.is_absolute() or '..' in p.parts:
+                raise ValueError('下载器路径映射不是明确的本地路径')
+            return str(p)
+
+        local_save = mapped(save)
+        members = service.instance.get_files(tid=torrent_hash)
+        if not members:
+            raise RuntimeError('下载器文件清单查询失败或为空，已停止清理')
+        files = []
+        for member in members:
+            filename, size = value(member, 'name'), value(member, 'size')
+            relative = Path(str(filename or ''))
+            if (not filename or relative.is_absolute() or '..' in relative.parts
+                    or chr(92) in str(filename) or not isinstance(size, int) or isinstance(size, bool) or size < 0):
+                raise ValueError('下载任务包含不明确的相对文件名或文件大小')
+            path = mapped(Path(save) / relative)
+            if Path(path) == Path(local_save) or not Path(path).is_relative_to(local_save):
+                raise ValueError('下载器文件映射逃出其保存目录，已停止')
+            files.append({'path': path, 'size': size})
+        if len({x['path'] for x in files}) != len(files):
+            raise ValueError('下载器文件映射产生重复路径，已停止')
+        return {'exists': True, 'binding': binding,
+                'save_path': local_save, 'files': sorted(files, key=lambda x: x['path'])}
+
+    @classmethod
+    def detach_torrent(cls, name: str, torrent_hash: str) -> None:
+        """Remove only the exact task, never delegate data deletion to a client."""
+        service = cls._download_service(name)
+        if not service.instance.delete_torrents(delete_file=False, ids=torrent_hash):
+            raise RuntimeError(f'下载器未接受移除任务请求：{name}')
+
+    @classmethod
+    def ensure_cleanup_exclusive(cls, plan: dict) -> None:
+        """Protect data referenced by another torrent, including cross-seed hardlinks."""
+        from app.sdk.services import DownloaderHelper
+        services = DownloaderHelper().get_services()
+        planned = {(t['name'], t['hash']) for t in plan['torrents'] if t['state'] != 'removed'}
+        paths = {x['path'] for x in plan['files']}
+        inodes = {(p.stat().st_dev, p.stat().st_ino) for raw in paths if (p := Path(raw)).exists()}
+        for name in services:
+            service = cls._download_service(name)
+            torrents, error = service.instance.get_torrents()
+            if error or torrents is None:
+                raise RuntimeError('无法确认其他做种任务的文件引用，已停止清理')
+            for torrent in torrents:
+                tid = cls._torrent_id(torrent)
+                if (name, tid) in planned:
+                    continue
+                snapshot = cls.torrent_snapshot(name, tid)
+                if not snapshot.get('exists'):
+                    continue
+                for member in snapshot['files']:
+                    p = Path(member['path'])
+                    if str(p) in paths or (p.exists() and (p.stat().st_dev, p.stat().st_ino) in inodes):
+                        raise ValueError('存在其他下载/做种任务引用本季文件，已保留，需先处理关联任务')
+
+    @staticmethod
+    def check_cms(config: dict) -> str:
+        """Check the existing plugin and directed event capability without sending."""
+        from app.sdk.events import eventmanager
+        from app.schemas.types import EventType
+        if not (config and config.get('enabled') is True and config.get('cms_domain') and config.get('cms_api_token')):
+            raise RuntimeError('CMS通知V3未启用或配置不完整，请检查该插件配置')
+        handler = 'app.plugins.cmsnotify.CMSNotify.monitor'
+        if (not callable(getattr(eventmanager, 'broadcast_handler_ids', None))
+                or not callable(getattr(eventmanager, 'send_event_strict', None))):
+            raise RuntimeError('MP缺少定向事件通知接口，未通知CMS')
+        if handler not in eventmanager.broadcast_handler_ids(EventType.TransferComplete):
+            raise RuntimeError('CMS通知V3事件监听未就绪，稍后重试')
+        return handler
+
+    @classmethod
+    def notify_cms(cls, job: dict, config: dict) -> None:
+        """Deliver one verified-season copy result only to the existing CMS plugin.
+
+        This is a completion notification for real storage copies, not a request
+        to scrape/transfer and not a fabricated native transfer-history record.
+        The CMS plugin retains its own credentials, batching and notification mode.
+        """
+        from app.sdk.events import TransferResultContractData, eventmanager
+        from app.schemas.file import FileItem
+        from app.schemas.transfer import TransferInfo
+        from app.schemas.types import EventType
+        handler = cls.check_cms(config)
+        manifest = job.get('manifest') or []
+        if not manifest or not all(x.get('verified') for x in manifest):
+            raise ValueError('本季视频尚未全部上传确认，不能通知CMS')
+        remote_items = []
+        for item in manifest:
+            remote = cls.remote_item(item['target'])
+            if not cls.matches(remote, item['target'], item['size']):
+                raise ValueError('115视频未全部确认完整，不能通知CMS')
+            remote_items.append(FileItem.model_validate(remote))
+        last = remote_items[-1]
+        parent = PurePosixPath(last.path).parent
+        folder = FileItem(storage='u115', type='dir', path=str(parent), name=parent.name)
+        result = TransferInfo(success=True, target_diritem=folder, target_item=last,
+            transfer_type='copy', file_count=len(manifest), total_size=sum(x['size'] for x in manifest),
+            file_list=[x['source'] for x in manifest], file_list_new=[x['target'] for x in manifest],
+            need_scrape=False, need_notify=False, message='完结剧集转存115：整季视频存储上传已确认完整')
+        payload = TransferResultContractData(transferinfo=result,
+            idempotency_key='completed115transfer:' + fingerprint([job['id'], [x['target'] for x in manifest]]))
+        eventmanager.send_event_strict(EventType.TransferComplete, payload, handler_id=handler)
