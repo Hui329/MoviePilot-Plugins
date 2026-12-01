@@ -7,7 +7,17 @@ import time
 import unittest
 from pathlib import Path
 
-from support import Event, FakeGateway, Plugin, PluginBase, logic
+from support import Event, FakeGateway, MessageType, Plugin, PluginBase, logic
+
+
+def buttons(tree):
+    """Collect page buttons with their click API calls, in render order."""
+    found = []
+    for node in tree if isinstance(tree, list) else [tree]:
+        if node.get('component') == 'VBtn':
+            found.append((node['text'], node['events']['click']))
+        found.extend(buttons(node.get('content', [])))
+    return found
 
 
 class Workflow(unittest.TestCase):
@@ -311,5 +321,59 @@ class Workflow(unittest.TestCase):
         self.assertTrue(self.plugin.get_page())
         for api in self.plugin.get_api():
             self.assertEqual(api['auth'], 'bear')
+            self.assertIn('response_model', api)
             if api['path'] != '/records':
                 self.assertEqual(api['methods'], ['POST'])
+
+    def test_api_responses_use_strict_envelope(self):
+        key = self.discover()
+        responses = [
+            self.plugin.api_records(), self.plugin.api_scan(),
+            self.plugin.api_confirm({'job_id': key}),
+            self.plugin.api_confirm({'job_id': 'missing', 'confirm': True}),
+            self.plugin.api_confirm({'job_id': key, 'confirm': True, 'total_episodes': 3}),
+            self.plugin.api_retry({}),
+        ]
+        self.plugin.stop_service()
+        responses += [self.plugin.api_scan(), self.plugin.api_confirm({}), self.plugin.api_retry({})]
+        for response in responses:
+            self.assertEqual(set(response), {'success', 'message', 'data'})
+            self.assertIsInstance(response['message'], str)
+            self.assertIsInstance(response['data'], dict)
+
+    def test_page_buttons_match_job_state_and_drive_the_api(self):
+        self.gateway.query_error = True
+        job = self.manual()
+        self.assertEqual(job['state'], 'failed')
+        found = dict(buttons(self.plugin.get_page()))
+        self.assertEqual(set(found), {'立即检查', '重试全部失败任务', '重试此任务', '确认完结（按TMDB集数）'})
+        for click in found.values():
+            self.assertEqual(click['method'], 'post')
+            self.assertTrue(click['api'].startswith('plugin/Completed115Transfer/'))
+        self.assertEqual(found['重试此任务']['params'], {'job_id': job['id']})
+        self.assertEqual(found['确认完结（按TMDB集数）']['params'],
+                         {'job_id': job['id'], 'confirm': True, 'total_episodes': 0})
+        # Simulate the host posting the button's params to the named endpoint.
+        self.gateway.query_error = False
+        click = found['重试此任务']
+        endpoint = {api['path']: api['endpoint'] for api in self.plugin.get_api()}['/' + click['api'].rsplit('/', 1)[1]]
+        self.assertTrue(endpoint(click['params'])['success'])
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'completed')
+        self.assertEqual([text for text, _ in buttons(self.plugin.get_page())], ['立即检查'])
+        self.plugin.stop_service()
+        self.assertFalse(buttons(self.plugin.get_page()))
+
+    def test_page_confirm_button_admits_waiting_job(self):
+        key = self.discover()
+        self.assertEqual(self.plugin._jobs[key]['state'], 'waiting_stability')
+        click = dict(buttons(self.plugin.get_page()))['确认完结（按TMDB集数）']
+        self.assertTrue(self.plugin.api_confirm(click['params'])['success'])
+        self.plugin.run_cycle()
+        self.assertEqual(self.plugin._jobs[key]['state'], 'completed')
+
+    def test_notifications_use_plugin_message_type(self):
+        self.plugin.init_plugin(dict(self.config, notify=True))
+        self.manual()
+        self.assertTrue(self.plugin.messages)
+        self.assertTrue(all(m['mtype'] is MessageType.Plugin for m in self.plugin.messages))

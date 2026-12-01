@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app.schemas.types import EventType
+from app.schemas.types import EventType, MessageType
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
@@ -28,7 +28,7 @@ class Completed115Transfer(_PluginBase):
     plugin_name = '完结剧集转存115'
     plugin_desc = '只检查已完成订阅的电视剧；某季集数齐全并稳定后复制到115，保留本地文件。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.1.1'
+    plugin_version = '0.1.2'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100
@@ -191,8 +191,14 @@ class Completed115Transfer(_PluginBase):
         return []
 
     def get_api(self) -> list[dict]:
-        """Expose authenticated reads and POST-only manual mutations."""
-        return [{'path': path_, 'endpoint': endpoint, 'methods': [method], 'auth': 'bear', 'summary': summary}
+        """Expose authenticated reads and POST-only manual mutations.
+
+        Every endpoint returns the strict {success, message, data} envelope, which
+        the host's page-button client requires.
+        """
+        from app.schemas import Response
+        return [{'path': path_, 'endpoint': endpoint, 'methods': [method], 'auth': 'bear', 'summary': summary,
+                 'response_model': Response[dict]}
                 for path_, endpoint, method, summary in (
                     ('/records', self.api_records, 'GET', '查看任务和文件清单'),
                     ('/scan', self.api_scan, 'POST', '检查已完成订阅'),
@@ -200,54 +206,59 @@ class Completed115Transfer(_PluginBase):
                     ('/retry', self.api_retry, 'POST', '重试失败任务'),
                 )]
 
+    @staticmethod
+    def _response(success: bool, message: str, data: dict | None = None) -> dict:
+        """Build the host envelope without extra top-level fields."""
+        return {'success': success, 'message': message, 'data': data or {}}
+
     def api_records(self) -> dict:
         """Return a detached report that cannot mutate worker state."""
         with self._state_lock:
-            return {'success': True, 'data': {'jobs': copy.deepcopy(list(self._jobs.values())),
+            return self._response(True, '', {'jobs': copy.deepcopy(list(self._jobs.values())),
                     'pending_subscriptions': copy.deepcopy(list(self._events.values())),
-                    'enabled': self._enabled, 'dry_run': self._config['dry_run'], 'error': self._error}}
+                    'enabled': self._enabled, 'dry_run': self._config['dry_run'], 'error': self._error})
 
     def api_scan(self) -> dict:
         """Wake pending subscription candidates without scanning unrelated history."""
         if not self._enabled:
-            return {'success': False, 'message': self._error or '请先启用插件并选择目录'}
+            return self._response(False, self._error or '请先启用插件并选择目录')
         with self._state_lock:
             self._scan_requested = True
             self._scan_revision += 1
             self._persist()
         scheduled = self._schedule()
-        return {'success': True, 'message': '已保存订阅检查请求', 'data': {'scheduled': scheduled}}
+        return self._response(True, '已保存订阅检查请求', {'scheduled': scheduled})
 
     def _confirm(self, job_id: str, total: int) -> dict:
         """Allow a human to waive admission delay, never the copy/verification rules."""
         with self._state_lock:
             job = self._jobs.get(job_id)
             if not job:
-                return {'success': False, 'message': '请选择已收到订阅完成事件的任务'}
+                return self._response(False, '请选择已收到订阅完成事件的任务')
             if job.get('origin') != 'subscribe':
-                return {'success': False, 'message': '此任务不是由电视剧订阅完成事件创建，不能确认或处理'}
+                return self._response(False, '此任务不是由电视剧订阅完成事件创建，不能确认或处理')
             if job['state'] in BUSY_STATES:
-                return {'success': False, 'message': '任务正在处理，请结束后再操作'}
+                return self._response(False, '任务正在处理，请结束后再操作')
             if job['source_key'] not in self._config['source_directories']:
-                return {'success': False, 'message': '此任务的本地库不在当前选择范围'}
+                return self._response(False, '此任务的本地库不在当前选择范围')
             job.update(manual=True, manual_total=total, state='pending', attempts=0, next_run=0,
                        message='用户已确认本季完结，准备按清单检查', updated_at=time.time())
             self._persist()
-        return {'success': True, 'message': '已确认；试运行开关仍然有效'}
+        return self._response(True, '已确认；试运行开关仍然有效', {'job_id': job_id})
 
     def api_confirm(self, payload: dict) -> dict:
         """Require explicit confirmation and validate the optional human episode count."""
         if not self._enabled:
-            return {'success': False, 'message': '插件未启用'}
+            return self._response(False, '插件未启用')
         if payload.get('confirm') is not True:
-            return {'success': False, 'message': '需要显式传入confirm=true'}
+            return self._response(False, '需要显式传入confirm=true')
         try:
             raw = payload.get('total_episodes', 0)
             total = int(raw)
             if isinstance(raw, bool) or str(total) != str(raw) or not 0 <= total <= 1000:
                 raise ValueError()
         except (TypeError, ValueError):
-            return {'success': False, 'message': '总集数必须为0至1000的整数'}
+            return self._response(False, '总集数必须为0至1000的整数')
         response = self._confirm(str(payload.get('job_id') or ''), total)
         if response['success']:
             self._schedule()
@@ -267,10 +278,10 @@ class Completed115Transfer(_PluginBase):
     def api_retry(self, payload: dict) -> dict:
         """Retry one failed job or all failed jobs without bypassing validation."""
         if not self._enabled:
-            return {'success': False, 'message': '插件未启用'}
+            return self._response(False, '插件未启用')
         count = self._reset_failed(str(payload.get('job_id') or '') or None)
         self._schedule()
-        return {'success': True, 'message': f'已重置{count}个失败任务'}
+        return self._response(True, f'已重置{count}个失败任务', {'reset': count})
 
     @eventmanager.register(EventType.SubscribeComplete)
     def on_subscribe_complete(self, event: Event) -> None:
@@ -541,7 +552,8 @@ class Completed115Transfer(_PluginBase):
         if not cfg['notify']:
             return
         try:
-            self.post_message(title=f"完结剧集转存115：{job['title']} 第{job['season']}季", text=message)
+            self.post_message(mtype=MessageType.Plugin,
+                              title=f"完结剧集转存115：{job['title']} 第{job['season']}季", text=message)
         except Exception as exc:
             logger.warning(f'完结剧集转存115：通知发送失败：{exc}')
 
@@ -557,7 +569,8 @@ class Completed115Transfer(_PluginBase):
         return form(directories, jobs, error)
 
     def get_page(self) -> list[dict]:
-        """Render a detached status and manifest report."""
+        """Render a detached status and manifest report with state-scoped actions."""
         with self._state_lock:
             return page(copy.deepcopy(list(self._jobs.values())), self._error,
-                        copy.deepcopy(list(self._events.values())))
+                        copy.deepcopy(list(self._events.values())),
+                        plugin_id=self.__class__.__name__, enabled=self._enabled)

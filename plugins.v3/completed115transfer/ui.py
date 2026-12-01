@@ -1,7 +1,7 @@
 """Native Vuetify configuration and task-report components."""
 from __future__ import annotations
 
-from .logic import STATE_LABELS, directory_key
+from .logic import BUSY_STATES, STATE_LABELS, directory_key
 
 DEFAULTS = {
     'enabled': False, 'dry_run': True, 'watch_subscriptions': True,
@@ -22,6 +22,15 @@ def section(title: str, content: list[dict]) -> dict:
     return {'component': 'VCard', 'props': {'variant': 'outlined', 'class': 'mb-4'}, 'content': [
         {'component': 'VCardTitle', 'text': title}, {'component': 'VCardText', 'content': content},
     ]}
+
+
+def button(text: str, plugin_id: str, path: str, params: dict | None = None,
+           color: str = 'primary', icon: str = 'mdi-play') -> dict:
+    """POST to this plugin's own API; the host refreshes the page after the call."""
+    return {'component': 'VBtn', 'props': {'color': color, 'variant': 'tonal', 'size': 'small',
+                                           'prepend-icon': icon, 'class': 'mr-2 mb-2'},
+            'text': text, 'events': {'click': {'api': f'plugin/{plugin_id}/{path}', 'method': 'post',
+                                               'params': params or {}}}}
 
 
 def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[dict], dict]:
@@ -67,12 +76,40 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
     return [{'component': 'VForm', 'content': controls}], defaults
 
 
-def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None = None) -> list[dict]:
-    """Display task status and exact local-to-cloud video manifests."""
+def job_actions(job: dict, plugin_id: str) -> list[dict]:
+    """Offer only the actions the API would accept for this job's current state."""
+    if job.get('origin') != 'subscribe' or job['state'] in BUSY_STATES or job['state'] == 'completed':
+        return []
+    actions = []
+    if job['state'] in ('failed', 'paused'):
+        actions.append({'component': 'div', 'props': {'class': 'mt-2'}, 'content': [
+            button('重试此任务', plugin_id, 'retry', {'job_id': job['id']}, icon='mdi-restart')]})
+    # Manual confirmation skips the waiting rules, so keep it behind an expandable
+    # block instead of a one-click button next to retry.
+    actions.append({'component': 'details', 'props': {'class': 'mt-2'}, 'content': [
+        {'component': 'summary', 'text': '手动确认本季完结'},
+        {'component': 'div', 'props': {'class': 'text-caption my-2'}, 'text':
+         '按TMDB本季单集列表确认完结，跳过播出日期、等待天数和24小时复查；仍校验本地集号和115文件，试运行开关仍然有效。'
+         'TMDB集数错误时，请在插件设置中填写正确总集数再确认。'},
+        button('确认完结（按TMDB集数）', plugin_id, 'confirm',
+               {'job_id': job['id'], 'confirm': True, 'total_episodes': 0}, color='warning', icon='mdi-check'),
+    ]})
+    return actions
+
+
+def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None = None,
+         plugin_id: str = 'Completed115Transfer', enabled: bool = False) -> list[dict]:
+    """Display task status, exact local-to-cloud video manifests and state-scoped actions."""
     content = [{'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
-                '只检查已完成订阅的电视剧，不扫描整个本地媒体库。首版只转存115并保留本地文件。手动确认和重试请在插件设置中操作。重新打开详情可查看最新进度。'}}]
+                '只检查已完成订阅的电视剧，不扫描整个本地媒体库。首版只转存115并保留本地文件。'
+                '可在下方直接检查、重试或确认完结；需要修正总集数时请在插件设置中操作。重新打开详情可查看最新进度。'}}]
     if error:
         content.append({'component': 'VAlert', 'props': {'type': 'error', 'text': error}})
+    if enabled:
+        toolbar = [button('立即检查', plugin_id, 'scan', icon='mdi-magnify')]
+        if any(j.get('origin') == 'subscribe' and j['state'] in ('failed', 'paused') for j in jobs):
+            toolbar.append(button('重试全部失败任务', plugin_id, 'retry', icon='mdi-restart'))
+        content.append({'component': 'div', 'props': {'class': 'mb-2'}, 'content': toolbar})
     if pending_subscriptions:
         content.append(section('订阅已完成，等待所选本地库的整理历史', [
             {'component': 'div', 'text': f"{item['title']} · 第{item['season']}季 · TMDB {item['media_id']}"}
@@ -101,5 +138,6 @@ def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None 
                 *[{'component': 'div', 'text': f"{STATE_LABELS.get(t['state'], t['state'])}：{t['message']}",
                    'props': {'class': 'text-caption mt-1'}} for t in job.get('transitions', [])[-10:]],
             ]},
+            *(job_actions(job, plugin_id) if enabled else []),
         ]))
     return content

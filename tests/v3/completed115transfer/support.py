@@ -60,10 +60,20 @@ class EventManager:
         return lambda function: function
 
 
+class MessageType(Enum):
+    Plugin = '插件'
+
+
+class Response:
+    """Stands in for the generic pydantic envelope; only subscripting is needed here."""
+    def __class_getitem__(cls, item):
+        return cls
+
+
 module('app')
 module('app.plugins')
-module('app.schemas')
-module('app.schemas.types', EventType=EventType)
+module('app.schemas', Response=Response)
+module('app.schemas.types', EventType=EventType, MessageType=MessageType)
 module('app.sdk')
 module('app.sdk.plugin', _PluginBase=PluginBase)
 module('app.sdk.events', Event=Event, eventmanager=EventManager())
