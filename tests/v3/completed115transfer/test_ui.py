@@ -154,6 +154,31 @@ class UploadReport(unittest.TestCase):
         self.assertNotIn('试运行', str(form))
         self.assertIn('24小时', visible_text(form))
 
+    def test_settings_offer_video_upload_only_without_sidecar_switch(self):
+        form, defaults = ui.form([], [], '')
+        self.assertNotIn('include_sidecar', defaults)
+        self.assertFalse(any(node.get('props', {}).get('model') == 'include_sidecar' for node in nodes(form)))
+        text = visible_text(form)
+        self.assertIn('仅上传视频文件', text)
+        self.assertIn('不上传字幕、海报、NFO', text)
+        self.assertIn('不刮削', text)
+        self.assertIn('CMS', text)
+
+    def test_interval_fields_have_responsive_columns_and_explicit_vertical_spacing(self):
+        form, defaults = ui.form([], [], '')
+        row = next(node for node in nodes(form) if node.get('component') == 'VRow')
+        columns = row['content']
+        self.assertEqual(len(columns), 4)
+        for column in columns:
+            self.assertEqual(column['component'], 'VCol')
+            self.assertEqual(column['props'], {'cols': 12, 'md': 6, 'class': 'py-3'})
+            field = column['content'][0]['props']
+            self.assertEqual(field['variant'], 'outlined')
+            self.assertEqual(field['density'], 'comfortable')
+            self.assertEqual(field['class'], 'mb-2')
+        self.assertEqual(defaults['check_interval_minutes'], 60)
+        self.assertEqual(defaults['retry_interval_minutes'], 60)
+
 
 if __name__ == '__main__':
     unittest.main()

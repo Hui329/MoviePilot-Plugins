@@ -1,4 +1,4 @@
-"""Wait for a completed season, then copy it to 115 using native MP V3 sorting."""
+"""Wait for a completed season, then upload its videos through native MP V3 storage."""
 from __future__ import annotations
 
 import copy
@@ -26,9 +26,9 @@ class Completed115Transfer(_PluginBase):
     """Persistent per-season tasks, with conservative automatic admission and manual override."""
 
     plugin_name = '完结剧集转存115'
-    plugin_desc = '只处理启用后新完成的电视剧订阅；本季完结且集数齐全后自动上传115，保留本地文件。'
+    plugin_desc = '只处理启用后新完成的电视剧订阅；本季完结且集数齐全后仅上传视频至115，不刮削，保留本地文件。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.1.4'
+    plugin_version = '0.1.5'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100
@@ -60,7 +60,8 @@ class Completed115Transfer(_PluginBase):
         # Upload is automatic after admission. Retire the old preview-only flag
         # even when an older MP configuration still supplies it.
         result.pop('dry_run', None)
-        for key in ('enabled', 'watch_subscriptions', 'include_sidecar',
+        result.pop('include_sidecar', None)
+        for key in ('enabled', 'watch_subscriptions',
                     'notify', 'onlyonce', 'retry_failed', 'manual_confirm'):
             if not isinstance(result[key], bool):
                 raise ValueError(f'{key}必须为布尔值，请重新保存插件配置')
@@ -106,7 +107,7 @@ class Completed115Transfer(_PluginBase):
                                    next_run=0, current_source='')
             actions = {key: normalized.get(key) for key in ('onlyonce', 'retry_failed', 'manual_confirm')}
             normalized.update(onlyonce=False, retry_failed=False, manual_confirm=False)
-            if any(actions.values()) or 'dry_run' in (config or {}):
+            if any(actions.values()) or any(key in (config or {}) for key in ('dry_run', 'include_sidecar')):
                 self.update_config(normalized)
             if not normalized['enabled']:
                 return
@@ -493,7 +494,7 @@ class Completed115Transfer(_PluginBase):
                 if not active():
                     raise Cancelled()
                 self._assert_source(item, source['library_path'])
-                preview = self._gateway.preview(item, job['media_id'], job['season'], target, cfg['include_sidecar'], active)
+                preview = self._gateway.preview(item, job['media_id'], job['season'], target, active)
                 destination = validate_preview(preview, item, job['season'], target['library_path'])
                 if destination in targets:
                     raise RuntimeError(f'多个本地版本被MP命名为同一115目标，请调整命名规则：{destination}')
@@ -516,7 +517,7 @@ class Completed115Transfer(_PluginBase):
                         raise RuntimeError(f"115存在同名文件但大小不一致或未知，未覆盖：{item['target']}")
                     item['skipped_existing'] = True
                 else:
-                    self._gateway.copy(item, job['media_id'], job['season'], target, cfg['include_sidecar'], active)
+                    self._gateway.copy(item, job['media_id'], job['season'], target, active)
                     if not active():
                         raise Cancelled()
                     self._assert_source(item, source['library_path'])

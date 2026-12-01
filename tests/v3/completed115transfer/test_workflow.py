@@ -404,12 +404,20 @@ class Workflow(unittest.TestCase):
         self.assertFalse(self.gateway.copied)
 
     def test_corrupt_boolean_does_not_enable_upload(self):
-        for key in ('enabled', 'include_sidecar'):
+        for key in ('enabled', 'watch_subscriptions', 'notify'):
             with self.subTest(key=key):
                 self.plugin.init_plugin(dict(self.config, **{key: 'false'}))
                 self.assertFalse(self.plugin.get_state())
                 self.plugin.run_cycle()
                 self.assertFalse(self.gateway.copied)
+
+    def test_legacy_sidecar_setting_is_removed_even_when_enabled_or_invalid(self):
+        for old in (True, False, 'true'):
+            with self.subTest(old=old):
+                self.plugin.init_plugin(dict(self.config, include_sidecar=old))
+                self.assertTrue(self.plugin.get_state())
+                self.assertNotIn('include_sidecar', self.plugin._config)
+                self.assertNotIn('include_sidecar', self.plugin.saved_config)
 
     def test_ui_and_post_only_mutations(self):
         self.discover()

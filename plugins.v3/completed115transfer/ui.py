@@ -7,7 +7,7 @@ DEFAULTS = {
     'enabled': False, 'watch_subscriptions': True,
     'source_directories': [], 'target_directory': '', 'wait_days': 3,
     'check_interval_minutes': 60, 'retry_interval_minutes': 60, 'max_retries': 3,
-    'include_sidecar': True, 'notify': True, 'onlyonce': False, 'retry_failed': False,
+    'notify': True, 'onlyonce': False, 'retry_failed': False,
     'manual_job': '', 'manual_total': 0, 'manual_confirm': False,
 }
 UPLOAD_STATES = frozenset({'transferring', 'verifying', 'completed', 'failed', 'paused'})
@@ -35,20 +35,29 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
     controls = [
         section('运行方式', [field('VSwitch', 'enabled', '启用插件'),
             field('VSwitch', 'watch_subscriptions', '监听新完成的电视剧订阅'),
-            field('VSwitch', 'include_sidecar', '由MP同步整理附属文件'), field('VSwitch', 'notify', '完成及失败通知')]),
+            field('VSwitch', 'notify', '完成及失败通知'),
+            {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
+             '仅上传视频文件，不上传字幕、海报、NFO等附属文件，也不刮削。后续由CMS自行整理。'}}]),
         section('目录管理', [field('VSelect', 'source_directories', '订阅电视剧所在的本地媒体库', items=sources, multiple=True, chips=True, **select_props),
             field('VSelect', 'target_directory', '默认115整理目标目录', items=targets, **select_props),
             {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
-             '目录来自MP「目录管理」。沿用目标目录的分类、命名和刮削规则；首版强制复制，不删除本地文件，不覆盖同名冲突文件。'}}]),
+             '目录来自MP「目录管理」。沿用目标目录的路径和命名规则，仅复制视频；不刮削、不删除本地文件、不覆盖同名冲突文件。'}}]),
         section('按本地库指定115目标（可选）', [
             field('VSelect', f'target_{directory_key(d)}', f"{d.get('name') or d['library_path']} → 115（留空用默认）", items=targets, **select_props)
             for d in locals_]),
         section('自动检查与重试', [
-            field('VTextField', 'wait_days', '末集播出后等待天数', type='number', min=0, max=30),
-            field('VTextField', 'check_interval_minutes', '检查间隔（分钟，至少5）', type='number', min=5),
-            field('VTextField', 'max_retries', '失败后的额外重试次数', type='number', min=0, max=20),
-            field('VTextField', 'retry_interval_minutes', '失败重试间隔（分钟）', type='number', min=5),
-            {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
+            {'component': 'VRow', 'props': {'class': 'mt-1'}, 'content': [
+                {'component': 'VCol', 'props': {'cols': 12, 'md': 6, 'class': 'py-3'}, 'content': [
+                    field('VTextField', model, label, type='number', min=minimum, max=maximum,
+                          variant='outlined', density='comfortable', **{'hide-details': 'auto', 'class': 'mb-2'})
+                ]} for model, label, minimum, maximum in (
+                    ('wait_days', '末集播出后等待天数', 0, 30),
+                    ('check_interval_minutes', '检查间隔（分钟，至少5）', 5, 10080),
+                    ('max_retries', '失败后的额外重试次数', 0, 20),
+                    ('retry_interval_minutes', '失败重试间隔（分钟）', 5, 10080),
+                )
+            ]},
+            {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'class': 'mt-3', 'text':
              '自动转存还要求两次一致的TMDB季集数据，复查间隔至少24小时。TMDB未明确日期、集数不一致、缺集或特别篇均等待处理。'}}]),
         section('完结数据修正（可选）', [
             field('VSelect', 'manual_job', '选择订阅任务（等待本地整理记录后重新打开设置）', items=[
@@ -99,7 +108,7 @@ def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None 
          plugin_id: str = 'Completed115Transfer', enabled: bool = False) -> list[dict]:
     """Display automatic upload progress and outcomes without interactive task steps."""
     content = [{'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
-                '只处理插件启用后新完成的电视剧订阅。本季确认完结且本地视频齐全后自动上传115，保留本地文件。'
+                '只处理插件启用后新完成的电视剧订阅。本季确认完结且本地视频齐全后仅上传视频至115，不刮削，保留本地文件。'
                 '重新打开详情可查看最新进度。'}}]
     if error:
         content.append({'component': 'VAlert', 'props': {'type': 'error', 'text': error}})

@@ -4,8 +4,9 @@ import json
 import tempfile
 import types
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from support import Gateway, PACKAGE, ROOT
 
@@ -31,7 +32,7 @@ class NativeChain:
     def do_transfer(self, fileitem, mtype=None, media_source=None, media_id=None, season=None,
                     target_directory=None, target_storage=None, target_path=None, transfer_type=None,
                     background=True, manual=False, force=False, preview=False, reorganize=False,
-                    sync_extra_files=False, continue_callback=None):
+                    scrape=None, sync_extra_files=False, continue_callback=None):
         args = dict(locals())
         args.pop('self')
         self.calls.append(args)
@@ -56,10 +57,10 @@ class HostContract(unittest.TestCase):
         }, **updates)
 
     def preview_result(self, result, success=True):
-        with patch.object(Gateway, '_transfer', return_value=(success, result)):
-            return Gateway.preview(self.source, '123', 1, {}, True, lambda: True)
+        with patch.object(Gateway, '_native_preview', return_value=(success, result)):
+            return Gateway.preview(self.source, '123', 1, {}, lambda: True)
 
-    def test_actual_adapter_uses_internal_copy_and_never_reorganizes(self):
+    def test_native_sorting_is_preview_only_without_scraping_or_extra_sync(self):
         NativeChain.calls.clear()
         replacements = {
             'app.chain.transfer': fake_module('app.chain.transfer', TransferChain=NativeChain),
@@ -74,12 +75,10 @@ class HostContract(unittest.TestCase):
             item = {'source': str(source)}
             target = {'name': '115', 'library_path': '/cloud', 'library_storage': 'u115',
                       'transfer_type': 'copy', 'overwrite_mode': 'never'}
-            Gateway.preview(item, '123', 1, target, True, lambda: True)
-            Gateway.copy(item, '123', 1, target, True, lambda: True)
+            Gateway.preview(item, '123', 1, target, lambda: True)
             self.assertTrue(source.exists())
-        self.assertEqual(len(NativeChain.calls), 2)
+        self.assertEqual(len(NativeChain.calls), 1)
         self.assertTrue(NativeChain.calls[0]['preview'])
-        self.assertFalse(NativeChain.calls[1]['preview'])
         for call in NativeChain.calls:
             self.assertEqual(call['transfer_type'], 'copy')
             self.assertEqual(call['target_directory'].transfer_type, 'copy')
@@ -91,7 +90,8 @@ class HostContract(unittest.TestCase):
             self.assertTrue(call['force'])  # Per-source native history must not suppress another target.
             self.assertEqual(call['media_source'], 'themoviedb')
             self.assertEqual(call['media_id'], '123')
-            self.assertTrue(call['sync_extra_files'])
+            self.assertFalse(call['sync_extra_files'])
+            self.assertFalse(call['scrape'])
             self.assertTrue(call['continue_callback']())
 
     def test_target_directory_forces_copy_without_overwriting(self):
@@ -140,16 +140,15 @@ class HostContract(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, '包含其他视频'):
                         self.preview_result({'items': [self.preview_item(), extra]})
 
-    def test_preview_rejects_failed_main_or_sidecar_despite_other_skips(self):
-        for failed_name in ('S01E01.mkv', 'S01E01.zh.srt'):
-            for overall_success in (True, False):
-                with self.subTest(failed=failed_name, overall_success=overall_success):
-                    items = [self.preview_item(), self.preview_item('S01E01.zh.srt'),
-                             self.preview_item('poster.jpg', success=False, overwrite_skipped=True)]
-                    failed = next(item for item in items if Path(item['source']).name == failed_name)
-                    failed.update(success=False, message='存储查询失败')
-                    with self.assertRaisesRegex(RuntimeError, '存储查询失败'):
-                        self.preview_result({'items': items}, overall_success)
+    def test_preview_ignores_nonvideo_errors_but_rejects_a_failed_requested_video(self):
+        for overall_success in (True, False):
+            with self.subTest(overall_success=overall_success):
+                video = self.preview_item()
+                subtitle = self.preview_item('S01E01.zh.srt', success=False, message='字幕查询失败')
+                self.assertIs(self.preview_result({'items': [video, subtitle]}, overall_success), video)
+                video.update(success=False, message='视频查询失败')
+                with self.assertRaisesRegex(RuntimeError, '视频查询失败'):
+                    self.preview_result({'items': [video, subtitle]}, overall_success)
 
     def test_preview_requires_successful_native_summary_without_skips(self):
         with self.assertRaisesRegex(RuntimeError, '整理已取消'):
@@ -161,73 +160,101 @@ class HostContract(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     self.preview_result(result, False)
 
-    def copy_after_cover_skip(self, *, message=None, video=None, sidecars=None, remote=None, active=True):
-        source = dict(self.source, resolved_source=str(Path(self.source['source']).resolve()),
-                      episodes=[1], target='/cloud/Example/Season 01/S01E01.mkv', size=123)
-        reason = '媒体库存在同名文件，当前覆盖模式为不覆盖'
-        if video is None:
-            video = self.preview_item(success=False, overwrite_skipped=True, message=reason)
-        if sidecars is None:
-            sidecars = [self.preview_item('poster.jpg', success=False, overwrite_skipped=True, message=reason)]
-        if message is None:
-            message = 'poster.jpg ' + reason
-        if remote is None:
-            remote = {'type': 'file', 'path': source['target'], 'size': 123}
-        with patch.object(Gateway, '_transfer', side_effect=[
-            (False, message), (False, {'items': [video, *sidecars]})
-        ]) as transfer, patch.object(Gateway, 'remote_item',
-                                     **({'side_effect': remote} if isinstance(remote, Exception) else {'return_value': remote})) as query:
-            Gateway.copy(source, '123', 1, {'library_path': '/cloud'}, True, lambda: active)
-            self.assertEqual(transfer.call_count, 2)
-            query.assert_called_once_with(source['target'])
+    @contextmanager
+    def video_copy_fixture(self):
+        with tempfile.TemporaryDirectory() as temp:
+            local = Path(temp) / 'S01E01.mkv'
+            local.write_bytes(b'video')
+            for name in ('S01E01.srt', 'poster.jpg', 'S01E01.nfo'):
+                (local.parent / name).write_bytes(b'sidecar')
+            source = {'source': str(local), 'target': '/cloud/Example/Season 01/S01E01.mkv', 'size': 5}
+            target = {'library_path': '/cloud'}
+            storage = Mock()
+            storage.get_folder.return_value = {'storage': 'u115', 'type': 'dir', 'path': '/cloud/Example/Season 01'}
+            remote = {}
 
-    def test_copy_reconciles_only_confirmed_video_and_explicit_sidecar_skips(self):
-        self.copy_after_cover_skip()
-        self.copy_after_cover_skip(message={'message': 'poster.jpg 媒体库存在同名文件，当前覆盖模式为不覆盖'})
-        reason = '媒体库存在同名文件，当前覆盖模式为不覆盖'
-        self.copy_after_cover_skip(
-            message='poster.jpg ' + reason + '、fanart.jpg ' + reason,
-            sidecars=[self.preview_item(name, success=False, overwrite_skipped=True, message=reason)
-                      for name in ('poster.jpg', 'fanart.jpg')])
+            def upload(fileitem, path, new_name):
+                self.assertEqual(path, local)
+                self.assertEqual(new_name, 'S01E01.mkv')
+                item = {'type': 'file', 'path': source['target'], 'size': 5}
+                remote[item['path']] = item
+                return item
 
-    def test_copy_does_not_mask_native_video_or_unknown_or_truncated_errors(self):
-        for message in ('S01E01.mkv 上传失败', '存储连接超时', '',
-                        'poster.jpg 媒体库存在同名文件，当前覆盖模式为不覆盖，等3个文件错误！'):
-            with self.subTest(message=message), self.assertRaises(RuntimeError):
-                self.copy_after_cover_skip(message=message)
+            storage.upload_file.side_effect = upload
+            with patch.dict('sys.modules', {'app.chain.storage': fake_module('app.chain.storage', StorageChain=lambda: storage)}), \
+                    patch.object(Gateway, 'remote_item', side_effect=lambda path: remote.get(path)) as query:
+                yield source, target, storage, remote, query
 
-    def test_copy_requires_exact_nonzero_cloud_video_before_reconciling_cover_skip(self):
-        for remote in ({}, {'type': 'file', 'path': '/elsewhere/S01E01.mkv', 'size': 123},
-                       {'type': 'file', 'path': '/cloud/Example/Season 01/S01E01.mkv', 'size': 122},
-                       {'type': 'file', 'path': '/cloud/Example/Season 01/S01E01.mkv', 'size': None}):
-            with self.subTest(remote=remote), self.assertRaises(RuntimeError):
-                self.copy_after_cover_skip(remote=remote)
+    def test_storage_upload_passes_exactly_one_video_and_preserves_all_local_files(self):
+        with self.video_copy_fixture() as (source, target, storage, remote, query):
+            parent = Path(source['source']).parent
+            before = {p.name: p.read_bytes() for p in parent.iterdir()}
+            with patch.object(Gateway, '_native_preview', side_effect=AssertionError('copy must not sort')):
+                Gateway.copy(source, '123', 1, target, lambda: True)
+            storage.upload_file.assert_called_once_with(
+                fileitem=storage.get_folder.return_value, path=Path(source['source']), new_name='S01E01.mkv')
+            storage.get_folder.assert_called_once_with(storage='u115', path=Path('/cloud/Example/Season 01'))
+            storage.list_files.assert_not_called()
+            storage.delete_file.assert_not_called()
+            self.assertEqual({p.name: p.read_bytes() for p in parent.iterdir()}, before)
+            self.assertEqual(list(remote), [source['target']])
+            self.assertEqual(query.call_count, 2)
 
-    def test_copy_does_not_accept_a_video_still_only_planned_or_queued(self):
-        with self.assertRaises(RuntimeError):
-            self.copy_after_cover_skip(video=self.preview_item())
+    def test_storage_existing_video_is_checked_without_upload_or_overwrite(self):
+        for size in (5, 4, None):
+            with self.subTest(size=size), self.video_copy_fixture() as (source, target, storage, remote, query):
+                remote[source['target']] = {'type': 'file', 'path': source['target'], 'size': size}
+                if size == 5:
+                    Gateway.copy(source, '123', 1, target, lambda: True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, '未覆盖'):
+                        Gateway.copy(source, '123', 1, target, lambda: True)
+                storage.upload_file.assert_not_called()
 
-    def test_copy_rechecks_native_plan_identity_and_all_sidecar_failures(self):
-        for changes in ({'episode': 2}, {'season': 2}, {'target': '/cloud/other/S01E01.mkv'}):
-            with self.subTest(changes=changes), self.assertRaises((RuntimeError, ValueError)):
-                self.copy_after_cover_skip(video=self.preview_item(
-                    success=False, overwrite_skipped=True, **changes))
-        with self.assertRaises(RuntimeError):
-            self.copy_after_cover_skip(sidecars=[self.preview_item('poster.jpg', success=False, message='上传失败')])
-        with self.assertRaises(RuntimeError):
-            self.copy_after_cover_skip(sidecars=[self.preview_item('S01E02.mkv', success=False, overwrite_skipped=True)])
+    def test_storage_unknown_query_state_never_uploads(self):
+        with self.video_copy_fixture() as (source, target, storage, remote, query):
+            query.side_effect = RuntimeError('115查询失败')
+            with self.assertRaisesRegex(RuntimeError, '115查询失败'):
+                Gateway.copy(source, '123', 1, target, lambda: True)
+            storage.upload_file.assert_not_called()
 
-    def test_copy_preserves_cancel_and_remote_query_errors(self):
-        with self.assertRaises(RuntimeError):
-            self.copy_after_cover_skip(active=False)
-        with self.assertRaisesRegex(RuntimeError, '115查询失败'):
-            self.copy_after_cover_skip(remote=RuntimeError('115查询失败'))
+    def test_storage_rejects_nonvideos_changed_size_and_escaped_target(self):
+        for change in ({'source_name': 'poster.jpg'}, {'size': 4}, {'size': 0},
+                       {'target': '/cloud/S01E01.nfo'}, {'target': '/other/S01E01.mkv'}):
+            with self.subTest(change=change), self.video_copy_fixture() as (source, target, storage, remote, query):
+                if 'source_name' in change:
+                    source['source'] = str(Path(source['source']).with_name(change['source_name']))
+                else:
+                    source.update(change)
+                with self.assertRaises((RuntimeError, ValueError)):
+                    Gateway.copy(source, '123', 1, target, lambda: True)
+                storage.upload_file.assert_not_called()
 
-    def test_copy_without_sidecars_keeps_native_failure(self):
-        with patch.object(Gateway, '_transfer', return_value=(False, '上传失败')) as transfer:
-            with self.assertRaisesRegex(RuntimeError, '上传失败'):
-                Gateway.copy(self.source, '123', 1, {}, False, lambda: True)
-            transfer.assert_called_once()
+    def test_storage_requires_exact_confirmed_upload_folder(self):
+        for change in ({'path': '/other'}, {'storage': 'local'}, {'type': 'file'}):
+            with self.subTest(change=change), self.video_copy_fixture() as (source, target, storage, remote, query):
+                storage.get_folder.return_value.update(change)
+                with self.assertRaisesRegex(RuntimeError, '上传目录'):
+                    Gateway.copy(source, '123', 1, target, lambda: True)
+                storage.upload_file.assert_not_called()
+
+    def test_storage_does_not_report_queued_missing_or_incomplete_upload_as_done(self):
+        for returned, final_size in ((None, None), ({'state': 'queued'}, None), ({'type': 'file'}, 4)):
+            with self.subTest(returned=returned), self.video_copy_fixture() as (source, target, storage, remote, query):
+                storage.upload_file.side_effect = None
+                storage.upload_file.return_value = returned
+                query.side_effect = [None, None if final_size is None else
+                                     {'type': 'file', 'path': source['target'], 'size': final_size}]
+                with self.assertRaisesRegex(RuntimeError, '未完整确认'):
+                    Gateway.copy(source, '123', 1, target, lambda: True)
+
+    def test_storage_honors_cancellation_before_and_after_single_upload(self):
+        from support import logic
+        for stops in ((False,), (True, False), (True, True, False)):
+            with self.subTest(stops=stops), self.video_copy_fixture() as (source, target, storage, remote, query):
+                with self.assertRaises(logic.Cancelled):
+                    Gateway.copy(source, '123', 1, target, Mock(side_effect=stops))
+                self.assertEqual(storage.upload_file.call_count, int(len(stops) == 3))
 
     def test_downloaded_current_v3_signature_accepts_all_adapter_keywords(self):
         contract = ROOT / '_reference/app/chain/transfer/workflow.py'

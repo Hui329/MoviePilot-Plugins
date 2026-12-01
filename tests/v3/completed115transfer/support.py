@@ -133,7 +133,7 @@ class FakeGateway:
     def season(self, media_id, season):
         return copy.deepcopy(self.seasons), copy.deepcopy(self.episodes)
 
-    def preview(self, source, media_id, season, target, include_sidecar, active):
+    def preview(self, source, media_id, season, target, active):
         self.previewed.append(source['source'])
         assert target['transfer_type'] == 'copy' and target['overwrite_mode'] == 'never'
         name = 'collision.mkv' if self.collision else Path(source['source']).name
@@ -142,7 +142,7 @@ class FakeGateway:
                 'episode': min(source['episodes']), 'episode_end': max(source['episodes']),
                 'target': target['library_path'] + '/Example/Season 01/' + name}
 
-    def copy(self, source, media_id, season, target, include_sidecar, active):
+    def copy(self, source, media_id, season, target, active):
         self.copied.append(source['source'])
         if self.failure_at == len(self.copied):
             raise RuntimeError('simulated upload interruption')
