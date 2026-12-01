@@ -28,7 +28,7 @@ class Completed115Transfer(_PluginBase):
     plugin_name = '完结剧集转存115'
     plugin_desc = '只处理启用后新完成的电视剧订阅；本季完结且集数齐全后自动上传115，保留本地文件。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.1.3'
+    plugin_version = '0.1.4'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100

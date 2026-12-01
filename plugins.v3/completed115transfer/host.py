@@ -5,7 +5,7 @@ import inspect
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .logic import VIDEO_EXTENSIONS, directory_key, plain, value
+from .logic import VIDEO_EXTENSIONS, directory_key, plain, validate_preview, value
 
 
 class MoviePilotGateway:
@@ -117,6 +117,11 @@ class MoviePilotGateway:
         several entries. Any other video, or any failed entry, still stops the task.
         """
         success, result = cls._transfer(source, media_id, season, target, True, include_sidecar, active)
+        return cls._checked_preview(source, success, result)[0]
+
+    @classmethod
+    def _checked_preview(cls, source: dict, success: bool, result: Any) -> tuple[dict, list[dict]]:
+        """Validate the complete native preview before using any of its entries."""
         if not isinstance(result, dict):
             raise RuntimeError(f'MP整理预览失败：{result or "未返回预览结果"}')
         items = [item for item in result.get('items') or [] if isinstance(item, dict)]
@@ -135,7 +140,7 @@ class MoviePilotGateway:
                 f"{Path(str(item.get('source') or '')).name} {item.get('message') or '未知原因'}" for item in failed[:3]))
         if not success and not any(item.get('overwrite_skipped') for item in items):
             raise RuntimeError(f'MP整理预览失败：{result.get("message") or "未确认成功"}')
-        return main[0]
+        return main[0], items
 
     @staticmethod
     def _names(items: list[dict]) -> str:
@@ -148,7 +153,23 @@ class MoviePilotGateway:
         """Execute native copying; a submitted/queued task is never reported as done."""
         success, result = cls._transfer(source, media_id, season, target, False, include_sidecar, active)
         if not success:
-            raise RuntimeError(str(result.get('message') if isinstance(result, dict) else result) or 'MP原生整理未确认成功')
+            message = str(result.get('message') if isinstance(result, dict) else result) or 'MP原生整理未确认成功'
+            # MP can copy the video successfully but report the entire batch as
+            # failed when a shared cover already exists. Only reconcile complete
+            # (untruncated) errors matching freshly confirmed non-video skips.
+            # Other failures and unconfirmed/queued video uploads remain errors.
+            if include_sidecar and active():
+                preview_ok, preview = cls._transfer(source, media_id, season, target, True, include_sidecar, active)
+                main, items = cls._checked_preview(source, preview_ok, preview)
+                skipped = {f"{Path(str(item['source'])).name} {item['message']}" for item in items
+                           if item is not main and item.get('overwrite_skipped') and item.get('message')}
+                errors = message.split('、')
+                if len(errors) <= 2 and all(error in skipped for error in errors) and main.get('overwrite_skipped'):
+                    path = validate_preview(main, source, season, target['library_path'])
+                    if (path == source.get('target')
+                            and cls.matches(cls.remote_item(path), path, source.get('size')) and active()):
+                        return
+            raise RuntimeError(message)
 
     @staticmethod
     def remote_item(path: str) -> dict | None:

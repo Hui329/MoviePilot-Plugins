@@ -161,6 +161,74 @@ class HostContract(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     self.preview_result(result, False)
 
+    def copy_after_cover_skip(self, *, message=None, video=None, sidecars=None, remote=None, active=True):
+        source = dict(self.source, resolved_source=str(Path(self.source['source']).resolve()),
+                      episodes=[1], target='/cloud/Example/Season 01/S01E01.mkv', size=123)
+        reason = '媒体库存在同名文件，当前覆盖模式为不覆盖'
+        if video is None:
+            video = self.preview_item(success=False, overwrite_skipped=True, message=reason)
+        if sidecars is None:
+            sidecars = [self.preview_item('poster.jpg', success=False, overwrite_skipped=True, message=reason)]
+        if message is None:
+            message = 'poster.jpg ' + reason
+        if remote is None:
+            remote = {'type': 'file', 'path': source['target'], 'size': 123}
+        with patch.object(Gateway, '_transfer', side_effect=[
+            (False, message), (False, {'items': [video, *sidecars]})
+        ]) as transfer, patch.object(Gateway, 'remote_item',
+                                     **({'side_effect': remote} if isinstance(remote, Exception) else {'return_value': remote})) as query:
+            Gateway.copy(source, '123', 1, {'library_path': '/cloud'}, True, lambda: active)
+            self.assertEqual(transfer.call_count, 2)
+            query.assert_called_once_with(source['target'])
+
+    def test_copy_reconciles_only_confirmed_video_and_explicit_sidecar_skips(self):
+        self.copy_after_cover_skip()
+        self.copy_after_cover_skip(message={'message': 'poster.jpg 媒体库存在同名文件，当前覆盖模式为不覆盖'})
+        reason = '媒体库存在同名文件，当前覆盖模式为不覆盖'
+        self.copy_after_cover_skip(
+            message='poster.jpg ' + reason + '、fanart.jpg ' + reason,
+            sidecars=[self.preview_item(name, success=False, overwrite_skipped=True, message=reason)
+                      for name in ('poster.jpg', 'fanart.jpg')])
+
+    def test_copy_does_not_mask_native_video_or_unknown_or_truncated_errors(self):
+        for message in ('S01E01.mkv 上传失败', '存储连接超时', '',
+                        'poster.jpg 媒体库存在同名文件，当前覆盖模式为不覆盖，等3个文件错误！'):
+            with self.subTest(message=message), self.assertRaises(RuntimeError):
+                self.copy_after_cover_skip(message=message)
+
+    def test_copy_requires_exact_nonzero_cloud_video_before_reconciling_cover_skip(self):
+        for remote in ({}, {'type': 'file', 'path': '/elsewhere/S01E01.mkv', 'size': 123},
+                       {'type': 'file', 'path': '/cloud/Example/Season 01/S01E01.mkv', 'size': 122},
+                       {'type': 'file', 'path': '/cloud/Example/Season 01/S01E01.mkv', 'size': None}):
+            with self.subTest(remote=remote), self.assertRaises(RuntimeError):
+                self.copy_after_cover_skip(remote=remote)
+
+    def test_copy_does_not_accept_a_video_still_only_planned_or_queued(self):
+        with self.assertRaises(RuntimeError):
+            self.copy_after_cover_skip(video=self.preview_item())
+
+    def test_copy_rechecks_native_plan_identity_and_all_sidecar_failures(self):
+        for changes in ({'episode': 2}, {'season': 2}, {'target': '/cloud/other/S01E01.mkv'}):
+            with self.subTest(changes=changes), self.assertRaises((RuntimeError, ValueError)):
+                self.copy_after_cover_skip(video=self.preview_item(
+                    success=False, overwrite_skipped=True, **changes))
+        with self.assertRaises(RuntimeError):
+            self.copy_after_cover_skip(sidecars=[self.preview_item('poster.jpg', success=False, message='上传失败')])
+        with self.assertRaises(RuntimeError):
+            self.copy_after_cover_skip(sidecars=[self.preview_item('S01E02.mkv', success=False, overwrite_skipped=True)])
+
+    def test_copy_preserves_cancel_and_remote_query_errors(self):
+        with self.assertRaises(RuntimeError):
+            self.copy_after_cover_skip(active=False)
+        with self.assertRaisesRegex(RuntimeError, '115查询失败'):
+            self.copy_after_cover_skip(remote=RuntimeError('115查询失败'))
+
+    def test_copy_without_sidecars_keeps_native_failure(self):
+        with patch.object(Gateway, '_transfer', return_value=(False, '上传失败')) as transfer:
+            with self.assertRaisesRegex(RuntimeError, '上传失败'):
+                Gateway.copy(self.source, '123', 1, {}, False, lambda: True)
+            transfer.assert_called_once()
+
     def test_downloaded_current_v3_signature_accepts_all_adapter_keywords(self):
         contract = ROOT / '_reference/app/chain/transfer/workflow.py'
         if not contract.exists():
