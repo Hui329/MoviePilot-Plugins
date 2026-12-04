@@ -36,7 +36,7 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
     select_props = {'item-title': 'title', 'item-value': 'value', 'variant': 'outlined', 'class': 'mb-3', 'clearable': True}
     controls = [
         section('运行方式', [field('VSwitch', 'enabled', '启用插件'),
-            field('VSwitch', 'watch_subscriptions', '监听新完成的电视剧订阅'),
+            field('VSwitch', 'watch_subscriptions', '同步当前及新增电视剧订阅'),
             field('VSwitch', 'notify', '完成及失败通知'),
             field('VSwitch', 'notify_cms', '整季上传后联动已配置的CMS通知V3'),
             {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
@@ -51,7 +51,7 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
         section('上传后清理本季', [
             field('VSwitch', 'cleanup_after_upload', '整季上传确认完整后自动清理本季本地文件和做种任务'),
             {'component': 'VAlert', 'props': {'type': 'warning', 'variant': 'tonal', 'text':
-             '默认关闭。仅对打开此开关后新收到的订阅完成事件生效，不追溯旧任务。清理本季媒体库视频、下载源、已关联硬链接和本季独立目录内的刮削文件，并移除对应做种任务。保留其他季及共用剧级资料；混合种子、未知路径、其他做种任务引用或文件变化时停止清理并显示原因。CMS自行接手STRM和Emby入库。'}}]),
+             '默认关闭。仅对打开此开关后首次纳入跟踪的订阅生效，不追溯旧任务。清理本季媒体库视频、下载源、已关联硬链接和本季独立目录内的刮削文件，并移除对应做种任务。保留其他季及共用剧级资料；混合种子、未知路径、其他做种任务引用或文件变化时停止清理并显示原因。CMS自行接手STRM和Emby入库。'}}]),
         section('自动检查与重试', [
             {'component': 'VRow', 'props': {'class': 'mt-1'}, 'content': [
                 {'component': 'VCol', 'props': {'cols': 12, 'md': 6, 'class': 'py-3'}, 'content': [
@@ -69,16 +69,17 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
         section('修正插件中等待处理的任务（可选）', [
             field('VSelect', 'manual_job', '选择已进入插件且尚未上传完成的任务', items=[
                 {'title': f"{j['title']} · 第{j['season']}季 · {state_label(j)}", 'value': j['id']}
-                for j in jobs if j.get('origin') == 'subscribe' and j['state'] not in ('checking', 'transferring', 'verifying', 'completed')], **select_props),
+                for j in jobs if j.get('origin') == 'subscribe' and not j.get('tracking_stopped')
+                and j['state'] not in ('checking', 'transferring', 'verifying', 'completed', 'cancelled')], **select_props),
             field('VTextField', 'manual_total', '正确总集数（0使用TMDB；数据错误时填写）', type='number', min=0, max=1000,
                   variant='outlined', **{'class': 'mt-3 mb-3'}),
             field('VSwitch', 'manual_confirm', '保存后确认本季完结并立即处理所选任务'),
             {'component': 'VAlert', 'props': {'type': 'warning', 'variant': 'tonal', 'text':
-             '只可修正已收到订阅完成事件并找到整理记录的任务，不能选择MP中尚未完成的订阅。手动确认跳过播出日期、等待天数及24小时复查；仍检查本地集号和115文件。正常自动运行无需使用。'}}]),
-        section('立即操作（保存后执行，开关自动复位）', [field('VSwitch', 'onlyonce', '立即检查插件中的待处理任务'),
+             '可修正当前正在跟踪、尚未上传完成的订阅任务，包含MP中仍在追更的订阅。手动确认跳过播出日期、等待天数及24小时复查；仍检查本地集号和115文件。已删除的订阅不能确认。正常自动运行无需使用。'}}]),
+        section('立即操作（保存后执行，开关自动复位）', [field('VSwitch', 'onlyonce', '立即同步订阅并检查完结'),
             field('VSwitch', 'retry_failed', '重新尝试上传、清理或CMS联动失败/暂停的任务'),
             {'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
-             '立即检查只唤醒插件已收到的订阅任务，不扫描历史、不跳过等待条件。重试只重置失败任务；上传已完成时只重试清理或CMS联动，不重新上传。'}}]),
+             '立即同步MP当前电视剧订阅并检查已有任务，不扫描全部历史、不跳过等待条件。手动删除后停止跟踪，MP正常完成后继续等待完结。重试只重置仍在跟踪的失败任务；上传已完成时只重试清理或CMS联动，不重新上传。'}}]),
     ]
     if error:
         controls.insert(0, {'component': 'VAlert', 'props': {'type': 'error', 'text': error}})
@@ -91,9 +92,12 @@ def state_label(job: dict) -> str:
     """Present upload outcomes without exposing internal preparation phases."""
     if job.get('origin') == 'history':
         return '已停用'
+    if job.get('tracking_stopped') and job.get('state') != 'completed':
+        return '已停止跟踪'
     labels = {'pending': '等待自动检查', 'checking': '检查完结条件',
               'simulated': '等待自动处理', 'transferring': '上传中', 'verifying': '上传中',
-              'completed': '上传完成', 'failed': '上传失败，等待重试', 'paused': '已暂停，重试次数已用完'}
+              'completed': '上传完成', 'failed': '上传失败，等待重试', 'paused': '已暂停，重试次数已用完',
+              'cancelled': '已停止跟踪'}
     state = job.get('state', 'pending')
     return labels.get(state, STATE_LABELS.get(state, state))
 
@@ -102,6 +106,8 @@ def file_result(job: dict, item: dict) -> str:
     """Use persisted file progress; never imply that every queued file is uploading."""
     if job.get('origin') == 'history':
         return '已停用'
+    if job.get('tracking_stopped'):
+        return '已上传' if item.get('verified') else '已停止跟踪'
     state = job.get('state', 'pending')
     if state in UPLOAD_STATES and item.get('verified'):
         return '115已存在' if item.get('skipped_existing') else '已上传'
@@ -115,22 +121,29 @@ def file_result(job: dict, item: dict) -> str:
 
 
 def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None = None,
-         plugin_id: str = 'Completed115Transfer', enabled: bool = False) -> list[dict]:
+         plugin_id: str = 'Completed115Transfer', enabled: bool = False,
+         subscriptions: list[dict] | None = None) -> list[dict]:
     """Display automatic upload progress and outcomes without interactive task steps."""
     content = [{'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal', 'text':
-                '只处理插件启用后新完成的电视剧订阅。本季确认完结且本地视频齐全后仅上传视频至115，不刮削。'
+                '同步MP当前及新增电视剧订阅；手动删除后停止跟踪，正常完成后继续等待完结。'
+                '本季确认完结且本地视频齐全后仅上传视频至115，不刮削。'
                 '上传记录在本插件及插件日志中，不写入MP整理历史。清理仅对已启用清理的新任务执行，重新打开详情可查看进度。'}}]
     if error:
         content.append({'component': 'VAlert', 'props': {'type': 'error', 'text': error}})
     if not enabled:
         content.append({'component': 'VAlert', 'props': {'type': 'info', 'variant': 'tonal',
                         'text': '插件当前未启用，启用后会自动处理符合条件的订阅任务。'}})
+    if subscriptions:
+        active = sum(x.get('status') == 'active' for x in subscriptions)
+        finished = sum(x.get('status') == 'completed' for x in subscriptions)
+        content.append({'component': 'div', 'props': {'class': 'mb-3'},
+                        'text': f'正在订阅：{active}项 · 正常完成后继续处理：{finished}项'})
     if pending_subscriptions:
         content.append(section('订阅已完成，等待本地整理完成', [
             {'component': 'div', 'text': f"{item['title']} · 第{item['season']}季"}
             for item in pending_subscriptions]))
     if not jobs:
-        content.append({'component': 'VAlert', 'props': {'type': 'info', 'text': '暂无任务。插件只会检查启用后收到的电视剧订阅完成事件。'}})
+        content.append({'component': 'VAlert', 'props': {'type': 'info', 'text': '暂无任务。启用后会同步MP当前电视剧订阅，新增订阅自动加入。'}})
     for job in sorted(jobs, key=lambda j: j.get('updated_at', 0), reverse=True):
         uploading = job['state'] in UPLOAD_STATES
         # A prior attempt's manifest is retained for history, but it does not
@@ -152,6 +165,9 @@ def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None 
             {'component': 'td', 'text': file_result(job, item)},
         ]} for item in items]
         details = [{'component': 'div', 'text': summary, 'props': {'class': 'mb-2'}}]
+        if job.get('tracking_stopped'):
+            details.append({'component': 'div', 'text': '订阅已移除，已停止跟踪；已上传的文件和记录保留。',
+                            'props': {'class': 'text-caption mb-2'}})
         cleanup = job.get('cleanup') or {}
         if job['state'] == 'completed':
             cms = job.get('cms_notify') or {}
@@ -168,7 +184,7 @@ def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None 
             if cleanup.get('message') and cleanup.get('state') != 'disabled':
                 details.append({'component': 'div', 'text': cleanup['message'], 'props': {'class': 'text-caption mb-2'}})
         if job.get('origin') == 'history':
-            details.append({'component': 'div', 'text': '旧版全库扫描任务已停用，只处理启用后新完成的电视剧订阅。',
+            details.append({'component': 'div', 'text': '旧版全库扫描任务已停用，仅跟踪当前及正常完成的电视剧订阅。',
                             'props': {'class': 'text-caption mb-2'}})
         elif job['state'] in ('waiting_metadata', 'waiting_complete', 'waiting_stability', 'failed', 'paused') and job.get('message'):
             details.append({'component': 'div', 'text': job['message'], 'props': {'class': 'text-caption mb-2'}})

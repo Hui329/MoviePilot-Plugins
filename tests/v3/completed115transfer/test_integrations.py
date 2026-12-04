@@ -123,6 +123,19 @@ class IntegrationContracts(unittest.TestCase):
                 Gateway.notify_cms(self.cms_job(), {'enabled': True, 'cms_domain': 'test', 'cms_api_token': 'test'})
         manager.send_event_strict.assert_not_called()
 
+    def test_cms_cancellation_after_remote_verification_stops_delivery(self):
+        from support import logic
+        manager = Mock()
+        manager.broadcast_handler_ids.return_value = ['app.plugins.cmsnotify.CMSNotify.monitor']
+        job = self.cms_job()
+        remote = {x['target']: {'path': x['target'], 'size': x['size'], 'type': 'file', 'storage': 'u115'}
+                  for x in job['manifest']}
+        with self.cms_context(manager), patch.object(Gateway, 'remote_item', side_effect=remote.get):
+            with self.assertRaises(logic.Cancelled):
+                Gateway.notify_cms(job, {'enabled': True, 'cms_domain': 'test', 'cms_api_token': 'test'},
+                                   Mock(side_effect=[True, True, False]))
+        manager.send_event_strict.assert_not_called()
+
     def test_cms_disabled_or_missing_listener_never_reports_success(self):
         manager = Mock()
         manager.broadcast_handler_ids.return_value = []

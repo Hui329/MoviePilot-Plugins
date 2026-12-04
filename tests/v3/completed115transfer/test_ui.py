@@ -179,6 +179,19 @@ class UploadReport(unittest.TestCase):
         self.assertEqual(defaults['check_interval_minutes'], 60)
         self.assertEqual(defaults['retry_interval_minutes'], 60)
 
+    def test_settings_and_page_describe_current_subscriptions_and_stop_deleted_tasks(self):
+        stopped = dict(self.job, state='cancelled', tracking_stopped=True)
+        tree, _ = ui.form([], [self.job, stopped], '')
+        text = visible_text(tree)
+        self.assertIn('仍在追更', text)
+        self.assertIn('手动删除后停止跟踪', text)
+        self.assertNotIn('不能选择MP中尚未完成', text)
+        select = next(n for n in nodes(tree) if n.get('props', {}).get('model') == 'manual_job')
+        self.assertEqual(len(select['props']['items']), 1)
+        report = ui.page([stopped], '', enabled=True, subscriptions=[{'status': 'active'}, {'status': 'completed'}])
+        self.assertIn('正在订阅：1项', visible_text(report))
+        self.assertIn('已停止跟踪', visible_text(report))
+
 
 if __name__ == '__main__':
     unittest.main()

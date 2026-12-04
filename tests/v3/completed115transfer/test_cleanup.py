@@ -293,15 +293,31 @@ class SeasonCleanup(unittest.TestCase):
         plugin, key = self.start_plugin()
         self.assertFalse(self.gateway.cms_jobs)
         original = self.gateway.notify_cms
-        def notify(job, config):
+        def notify(job, config, active=lambda: True):
             self.assertFalse(self.pairs[0][0].exists())
-            original(job, config)
+            original(job, config, active)
         self.gateway.notify_cms = notify
         plugin.run_cycle()
         self.assertEqual(self.gateway.cms_jobs, [key])
         self.assertEqual(plugin._jobs[key]['cms_notify']['state'], 'sent')
         plugin.run_cycle()
         self.assertEqual(self.gateway.cms_jobs, [key])
+
+    def test_subscription_deleted_before_cleanup_preserves_all_files_and_torrents(self):
+        plugin, key = self.start_plugin()
+        original = self.gateway.check_cms
+        def stop(config):
+            plugin.on_subscribe_deleted(Event({'subscribe_id': 17, 'subscribe_info': {
+                'media_id': '123', 'type': '电视剧', 'season': 1}}))
+            return original(config)
+        self.gateway.check_cms = stop
+        plugin.run_cycle()
+        self.assertEqual(plugin._jobs[key]['state'], 'completed')
+        self.assertTrue(plugin._jobs[key]['tracking_stopped'])
+        self.assert_local_intact()
+        self.assertFalse(self.gateway.detached or self.gateway.cms_jobs)
+        plugin.run_cycle()
+        self.assertFalse(self.gateway.detached or self.gateway.cms_jobs)
 
     def test_cms_failure_blocks_cleanup_without_reupload_and_retries_independently(self):
         plugin, key = self.start_plugin()

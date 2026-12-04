@@ -25,11 +25,12 @@ class MoviePilotGateway:
         """Fail visibly on hosts missing required V3 capabilities, before uploading."""
         from app.chain.storage import StorageChain
         from app.chain.transfer import TransferChain
-        from app.sdk.queries import list_transfer_history
+        from app.sdk.queries import list_transfer_history, list_subscriptions, get_subscription_history
         required = {'fileitem', 'target_directory', 'transfer_type', 'background', 'preview', 'force', 'scrape', 'continue_callback'}
         if not required.issubset(inspect.signature(TransferChain.do_transfer).parameters):
             raise RuntimeError('当前MP缺少所需V3整理接口，请更新MP后再启用')
-        if not callable(list_transfer_history) or not hasattr(StorageChain, 'get_file_item_strict'):
+        if (not all(callable(x) for x in (list_transfer_history, list_subscriptions, get_subscription_history))
+                or not hasattr(StorageChain, 'get_file_item_strict')):
             raise RuntimeError('当前MP缺少V3只读历史或严格存储查询接口，请更新MP')
         for name, parameters in (('upload_file', {'fileitem', 'path', 'new_name'}),
                                  ('get_folder', {'storage', 'path'})):
@@ -67,6 +68,28 @@ class MoviePilotGateway:
             if not batch.has_next:
                 return result
             page += 1
+
+    @staticmethod
+    def subscriptions() -> list[dict]:
+        """Read all current TV subscriptions, including paused ones, with stable pages."""
+        from app.schemas.types import MediaType
+        from app.sdk.queries import list_subscriptions
+        result, page = [], 1
+        while True:
+            batch = list_subscriptions(filters={'media_types': [MediaType.TV]}, page={
+                'page': page, 'count': 200, 'sort': {'field': 'id', 'direction': 'asc'},
+            })
+            result.extend(plain(item) for item in batch.items)
+            if not batch.has_next:
+                return result
+            page += 1
+
+    @staticmethod
+    def completed_subscription(subscribe_id: int) -> dict | None:
+        """Recover only a previously tracked ID; never enumerate completion history."""
+        from app.sdk.queries import get_subscription_history
+        item = get_subscription_history(subscribe_id)
+        return plain(item) if item is not None else None
 
     @staticmethod
     def season(media_id: str, season: int) -> tuple[list, list]:
@@ -319,7 +342,7 @@ class MoviePilotGateway:
         return handler
 
     @classmethod
-    def notify_cms(cls, job: dict, config: dict) -> None:
+    def notify_cms(cls, job: dict, config: dict, active=lambda: True) -> None:
         """Deliver one verified-season copy result only to the existing CMS plugin.
 
         This is a completion notification for real storage copies, not a request
@@ -336,6 +359,8 @@ class MoviePilotGateway:
             raise ValueError('本季视频尚未全部上传确认，不能通知CMS')
         remote_items = []
         for item in manifest:
+            if not active():
+                raise Cancelled()
             remote = cls.remote_item(item['target'])
             if not cls.matches(remote, item['target'], item['size']):
                 raise ValueError('115视频未全部确认完整，不能通知CMS')
@@ -349,4 +374,6 @@ class MoviePilotGateway:
             need_scrape=False, need_notify=False, message='完结剧集转存115：整季视频存储上传已确认完整')
         payload = TransferResultContractData(transferinfo=result,
             idempotency_key='completed115transfer:' + fingerprint([job['id'], [x['target'] for x in manifest]]))
+        if not active():
+            raise Cancelled()
         eventmanager.send_event_strict(EventType.TransferComplete, payload, handler_id=handler)

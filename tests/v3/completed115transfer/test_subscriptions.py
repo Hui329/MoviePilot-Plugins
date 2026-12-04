@@ -1,0 +1,306 @@
+"""Current-list synchronization, completion recovery and cancellation boundaries."""
+import copy
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+import test_workflow as workflow
+from support import Event, Gateway, Plugin, logic, plugin_module
+
+
+class SubscriptionSync(unittest.TestCase):
+    setUp = workflow.Workflow.setUp
+
+    @staticmethod
+    def subscription(sid=17, media_id='123', season=1, **changes):
+        return dict({'id': sid, 'media_source': 'themoviedb', 'media_id': media_id,
+                     'season': season, 'type': '电视剧', 'name': 'Example', 'date': '2026-12-04'}, **changes)
+
+    def enroll(self):
+        self.gateway.current_subscriptions = [self.subscription()]
+        self.plugin.run_cycle()
+        return next(iter(self.plugin._jobs.values()))
+
+    def ready(self, job):
+        job['observation']['first_seen'] -= 24 * 3600
+        job['next_run'] = 0
+
+    def delete(self, sid=17):
+        self.gateway.current_subscriptions = [x for x in self.gateway.current_subscriptions if x['id'] != sid]
+        self.plugin.on_subscribe_deleted(Event({'subscribe_id': sid, 'subscribe_info': self.subscription(sid)}))
+
+    def test_existing_subscription_is_checked_before_completion_event(self):
+        job = self.enroll()
+        self.assertEqual(job['state'], 'waiting_stability')
+        self.assertEqual(self.gateway.history_queries, ['123'])
+        self.assertEqual(self.plugin._subscriptions['17']['status'], 'active')
+        self.assertFalse(self.gateway.copied)
+        self.ready(job)
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'completed')
+        self.assertEqual(len(self.gateway.copied), 3)
+
+    def test_subscription_without_history_is_visible_and_can_correct_count(self):
+        self.gateway.rows = []
+        job = self.enroll()
+        self.assertEqual(job['state'], 'waiting_complete')
+        self.assertTrue(self.plugin.api_confirm({'job_id': job['id'], 'confirm': True, 'total_episodes': 12})['success'])
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_complete')
+        self.assertFalse(self.gateway.copied)
+
+    def test_new_subscription_and_season_are_added_by_next_sync(self):
+        self.enroll()
+        self.gateway.current_subscriptions.append(self.subscription(18, season=2))
+        self.plugin.on_subscribe_changed(Event({'subscribe_id': 18, 'mediainfo': {}}))
+        self.plugin.run_cycle()
+        self.assertEqual({j['season'] for j in self.plugin._jobs.values()}, {1, 2})
+        self.assertNotIn(None, self.gateway.history_queries)
+
+    def test_explicit_delete_stops_queries_confirmation_and_retry(self):
+        job = self.enroll()
+        self.delete()
+        self.assertEqual(job['state'], 'cancelled')
+        before = list(self.gateway.history_queries)
+        for _ in range(2):
+            self.plugin.run_cycle()
+        self.assertEqual(self.gateway.history_queries, before)
+        self.assertFalse(self.plugin.api_confirm({'job_id': job['id'], 'confirm': True})['success'])
+        self.assertEqual(self.plugin.api_retry({'job_id': job['id']})['data']['reset'], 0)
+        self.assertFalse(self.gateway.copied or self.gateway.detached or self.gateway.cms_jobs)
+
+    def test_disappeared_subscription_is_stopped_without_delete_event(self):
+        job = self.enroll()
+        self.gateway.current_subscriptions = []
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'cancelled')
+        self.assertEqual(self.plugin._subscriptions['17']['status'], 'missing')
+        with patch.object(self.gateway, 'completed_subscription', side_effect=AssertionError('must stop polling')):
+            self.plugin.run_cycle()
+        self.assertFalse(self.gateway.copied)
+
+    def test_normal_completion_continues_after_removal_from_current_list(self):
+        job = self.enroll()
+        self.gateway.current_subscriptions = []
+        self.plugin.on_subscribe_complete(Event({'subscribe_id': 17, 'subscribe_info': self.subscription()}))
+        self.ready(job)
+        self.plugin.run_cycle()
+        self.assertEqual(self.plugin._subscriptions['17']['status'], 'completed')
+        self.assertEqual(job['state'], 'completed')
+        self.assertEqual(len(self.gateway.copied), 3)
+
+    def test_restart_recovers_only_previously_tracked_completion_id(self):
+        job = self.enroll()
+        self.gateway.current_subscriptions = []
+        self.gateway.completed_subscription_history[17] = self.subscription()
+        self.ready(job)
+        self.plugin._persist()
+        self.plugin.stop_service()
+        restored = Plugin()
+        restored._gateway = self.gateway
+        restored.init_plugin(self.config)
+        with patch.object(self.gateway, 'completed_subscription', wraps=self.gateway.completed_subscription) as lookup:
+            restored.run_cycle()
+        lookup.assert_called_once_with(17)
+        self.assertEqual(restored._jobs[job['id']]['state'], 'completed')
+        self.assertEqual(restored._subscriptions['17']['status'], 'completed')
+
+    def test_wrong_completion_identity_cannot_keep_deleted_season_alive(self):
+        job = self.enroll()
+        self.gateway.current_subscriptions = []
+        self.gateway.completed_subscription_history[17] = self.subscription(season=2)
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'cancelled')
+        self.assertFalse(self.gateway.copied)
+
+    def test_failed_snapshot_never_cancels_or_uploads_existing_jobs(self):
+        job = self.enroll()
+        self.ready(job)
+        with patch.object(self.gateway, 'subscriptions', side_effect=RuntimeError('subscription read failed')):
+            self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_stability')
+        self.assertEqual(self.plugin._subscriptions['17']['status'], 'active')
+        self.assertIn('subscription read failed', self.plugin._error)
+        self.assertFalse(self.gateway.copied)
+
+    def test_failed_completion_query_is_unknown_and_does_not_cancel(self):
+        job = self.enroll()
+        self.gateway.current_subscriptions = []
+        with patch.object(self.gateway, 'completed_subscription', side_effect=RuntimeError('history unavailable')):
+            self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_stability')
+        self.assertFalse(self.gateway.copied)
+
+    def test_deleting_one_of_two_matching_subscriptions_keeps_the_other(self):
+        job = self.enroll()
+        self.gateway.current_subscriptions.append(self.subscription(18))
+        self.plugin.run_cycle()
+        self.delete()
+        self.assertFalse(job.get('tracking_stopped'))
+        self.ready(job)
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'completed')
+
+    def test_delete_during_upload_stops_remaining_files_and_cms(self):
+        job = self.enroll()
+        self.ready(job)
+        self.gateway.on_copy = lambda item: self.delete()
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'cancelled')
+        self.assertEqual(len(self.gateway.copied), 1)
+        self.assertFalse(self.gateway.cms_jobs or self.gateway.detached)
+        self.assertTrue(all(a.exists() and b.exists() for a, b in self.paths))
+
+    def test_delete_during_preview_aborts_before_any_upload(self):
+        job = self.enroll()
+        self.ready(job)
+        original = self.gateway.preview
+        def preview(*args):
+            result = original(*args)
+            self.delete()
+            return result
+        self.gateway.preview = preview
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'cancelled')
+        self.assertFalse(self.gateway.copied)
+
+    def test_newer_delete_event_wins_over_stale_snapshot(self):
+        job = self.enroll()
+        snapshot = copy.deepcopy(self.gateway.current_subscriptions)
+        def stale():
+            self.delete()
+            return snapshot
+        with patch.object(self.gateway, 'subscriptions', side_effect=stale):
+            self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'cancelled')
+        self.assertEqual(self.plugin._subscriptions['17']['status'], 'deleted')
+        self.assertFalse(self.gateway.copied)
+
+    def test_delayed_completion_replay_does_not_undo_explicit_delete(self):
+        job = self.enroll()
+        self.delete()
+        self.plugin.on_subscribe_complete(Event({'subscribe_id': 17, 'subscribe_info': self.subscription()}))
+        self.gateway.current_subscriptions = [self.subscription()]
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'cancelled')
+        self.assertEqual(self.plugin._subscriptions['17']['status'], 'deleted')
+
+    def test_resubscribe_with_new_id_rechecks_without_reuploading_existing_video(self):
+        job = self.enroll()
+        self.ready(job)
+        self.gateway.on_copy = lambda item: self.delete()
+        self.plugin.run_cycle()
+        first = self.gateway.copied[0]
+        self.gateway.on_copy = None
+        self.gateway.current_subscriptions = [self.subscription(18)]
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_stability')
+        self.assertFalse(job['manual'])
+        self.ready(job)
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'completed')
+        self.assertEqual(self.gateway.copied.count(first), 1)
+
+    def test_modified_identity_stops_old_season_and_tracks_new_season(self):
+        job = self.enroll()
+        new = self.subscription(season=2)
+        self.gateway.current_subscriptions = [new]
+        self.plugin.on_subscribe_changed(Event({'subscribe_id': 17, 'subscribe_info': new}))
+        self.assertEqual(job['state'], 'cancelled')
+        self.plugin.run_cycle()
+        self.assertEqual({j['season'] for j in self.plugin._jobs.values()}, {1, 2})
+        self.assertFalse(self.gateway.copied)
+
+    def test_cleanup_choice_is_frozen_when_subscription_first_enrolled(self):
+        job = self.enroll()
+        self.plugin.init_plugin(dict(self.config, cleanup_after_upload=True))
+        self.plugin.run_cycle()
+        self.assertFalse(self.plugin._jobs[job['id']]['cleanup_requested'])
+        self.assertFalse(self.plugin._subscriptions['17']['cleanup_requested'])
+
+    def test_movies_non_tmdb_and_specials_are_not_admitted(self):
+        self.gateway.current_subscriptions = [self.subscription(type='电影'),
+            self.subscription(18, media_source='bangumi'), self.subscription(19, season=0)]
+        self.plugin.run_cycle()
+        self.assertFalse(self.plugin._jobs or self.gateway.history_queries)
+
+    def test_local_sorting_wakes_current_subscription_but_cloud_upload_does_not(self):
+        job = self.enroll()
+        event = {'fileitem': {'storage': 'local'}, 'transferinfo': {'success': True,
+            'target_item': {'storage': 'local'}}, 'mediainfo': {'media_id': '123'}}
+        self.assertGreater(job['next_run'], 0)
+        self.plugin.on_transfer_complete(Event(event))
+        self.assertEqual(job['next_run'], 0)
+        job['next_run'] = 123456789
+        event['transferinfo']['target_item']['storage'] = 'u115'
+        self.plugin.on_transfer_complete(Event(event))
+        self.assertEqual(job['next_run'], 123456789)
+
+    def test_changing_subscription_to_unsupported_identity_stops_old_task_immediately(self):
+        job = self.enroll()
+        self.plugin.on_subscribe_changed(Event({'subscribe_id': 17,
+            'subscribe_info': self.subscription(media_source='bangumi')}))
+        self.assertEqual(job['state'], 'cancelled')
+
+    def test_stale_delete_of_old_identity_does_not_remove_modified_subscription(self):
+        self.enroll()
+        updated = self.subscription(season=2)
+        self.gateway.current_subscriptions = [updated]
+        self.plugin.on_subscribe_changed(Event({'subscribe_id': 17, 'subscribe_info': updated}))
+        self.plugin.on_subscribe_deleted(Event({'subscribe_id': 17, 'subscribe_info': self.subscription()}))
+        self.plugin.run_cycle()
+        self.assertEqual(self.plugin._subscriptions['17']['status'], 'active')
+        current = next(j for j in self.plugin._jobs.values() if j['season'] == 2)
+        self.assertFalse(current.get('tracking_stopped'))
+
+    def test_completed_upload_record_survives_deletion_without_later_cms_or_deletes(self):
+        job = self.enroll()
+        self.ready(job)
+        self.plugin.run_cycle()
+        copied = list(self.gateway.copied)
+        self.delete()
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'completed')
+        self.assertTrue(job['tracking_stopped'])
+        self.assertEqual(self.gateway.copied, copied)
+        self.assertEqual(len(self.gateway.cms_jobs), 1)
+        self.assertFalse(self.gateway.detached)
+
+    def test_old_completion_jobs_migrate_without_reupload_or_retroactive_cleanup(self):
+        self.enroll()
+        state = self.plugin.get_data('state')
+        state.pop('subscriptions')
+        key, job = next(iter(state['jobs'].items()))
+        job.update(state='completed', cms_notify={'state': 'sent'}, cleanup_requested=False)
+        self.plugin.save_data('state', state)
+        self.gateway.current_subscriptions = []
+        self.plugin.init_plugin(dict(self.config, cleanup_after_upload=True))
+        self.plugin.run_cycle()
+        self.assertEqual(self.plugin._jobs[key]['state'], 'completed')
+        self.assertFalse(self.plugin._jobs[key]['cleanup_requested'])
+        self.assertFalse(self.gateway.history_queries[1:] or self.gateway.copied or self.gateway.detached)
+
+
+class SubscriptionQueryContract(unittest.TestCase):
+    def context(self, **attributes):
+        sdk = types.ModuleType('app.sdk.queries')
+        sdk.__dict__.update(attributes)
+        types_module = types.ModuleType('app.schemas.types')
+        types_module.MediaType = types.SimpleNamespace(TV='电视剧')
+        return patch.dict('sys.modules', {'app.sdk.queries': sdk, 'app.schemas.types': types_module})
+
+    def test_current_subscriptions_read_all_tv_pages_without_state_filter(self):
+        query = Mock(side_effect=[types.SimpleNamespace(items=[{'id': 17}], has_next=True),
+                                  types.SimpleNamespace(items=[{'id': 18}], has_next=False)])
+        with self.context(list_subscriptions=query):
+            self.assertEqual(Gateway.subscriptions(), [{'id': 17}, {'id': 18}])
+        self.assertEqual(query.call_count, 2)
+        for page, call in enumerate(query.call_args_list, 1):
+            self.assertEqual(call.kwargs['filters'], {'media_types': ['电视剧']})
+            self.assertEqual(call.kwargs['page'], {'page': page, 'count': 200, 'sort': {'field': 'id', 'direction': 'asc'}})
+
+    def test_completion_recovery_queries_exact_id_without_listing_history(self):
+        query = Mock(return_value={'id': 17, 'season': 1})
+        with self.context(get_subscription_history=query):
+            self.assertEqual(Gateway.completed_subscription(17), {'id': 17, 'season': 1})
+        query.assert_called_once_with(17)

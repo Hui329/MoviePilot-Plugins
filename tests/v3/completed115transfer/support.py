@@ -48,6 +48,9 @@ class PluginBase:
 
 
 class EventType(Enum):
+    SubscribeAdded = 'subscribe.added'
+    SubscribeModified = 'subscribe.modified'
+    SubscribeDeleted = 'subscribe.deleted'
     SubscribeComplete = 'subscribe.complete'
     TransferComplete = 'transfer.complete'
 
@@ -128,6 +131,8 @@ class FakeGateway:
         self.exclusive_error = False
         self.cms_jobs = []
         self.cms_error = False
+        self.current_subscriptions = []
+        self.completed_subscription_history = {}
 
     def check_contracts(self):
         pass
@@ -138,6 +143,12 @@ class FakeGateway:
     def histories(self, media_id=None):
         self.history_queries.append(media_id)
         return copy.deepcopy([h for h in self.rows if not media_id or h['media_id'] == media_id])
+
+    def subscriptions(self):
+        return copy.deepcopy(self.current_subscriptions)
+
+    def completed_subscription(self, subscribe_id):
+        return copy.deepcopy(self.completed_subscription_history.get(subscribe_id))
 
     def season(self, media_id, season):
         return copy.deepcopy(self.seasons), copy.deepcopy(self.episodes)
@@ -184,7 +195,9 @@ class FakeGateway:
             raise RuntimeError('CMS通知V3 unavailable')
         return 'app.plugins.cmsnotify.CMSNotify.monitor'
 
-    def notify_cms(self, job, config):
+    def notify_cms(self, job, config, active=lambda: True):
+        if not active():
+            raise logic.Cancelled()
         self.check_cms(config)
         assert all(x['verified'] for x in job['manifest'])
         self.cms_jobs.append(job['id'])

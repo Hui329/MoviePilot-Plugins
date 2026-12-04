@@ -399,7 +399,10 @@ class Workflow(unittest.TestCase):
         self.plugin.on_subscribe_complete(Event({'subscribe_info': {'media_source': 'themoviedb',
             'media_id': '123', 'season': 1, 'type': '电视剧', 'name': 'Example'}}))
         self.plugin.run_cycle()
-        self.assertEqual(len(self.plugin.api_records()['data']['pending_subscriptions']), 1)
+        records = self.plugin.api_records()['data']
+        self.assertEqual(len(records['subscriptions']), 1)
+        self.assertEqual(len(records['jobs']), 1)
+        self.assertEqual(records['jobs'][0]['state'], 'waiting_complete')
         self.assertTrue(self.plugin.get_page())
         self.assertFalse(self.gateway.copied)
 

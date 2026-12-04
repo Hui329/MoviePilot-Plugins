@@ -14,7 +14,7 @@ STATE_LABELS = {
     'pending': '待检查', 'checking': '检查中', 'waiting_metadata': '等待TMDB数据',
     'waiting_complete': '等待本地集数齐全', 'waiting_stability': '等待完结复查',
     'simulated': '等待自动上传', 'transferring': '正在上传', 'verifying': '正在确认上传结果',
-    'completed': '上传完成', 'failed': '失败待重试', 'paused': '已暂停',
+    'completed': '上传完成', 'failed': '失败待重试', 'paused': '已暂停', 'cancelled': '已停止跟踪',
 }
 
 
