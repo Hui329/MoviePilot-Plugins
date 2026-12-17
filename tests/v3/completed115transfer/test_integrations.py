@@ -146,7 +146,7 @@ class IntegrationContracts(unittest.TestCase):
                 Gateway.notify_cms(self.cms_job(), {'enabled': True, 'cms_domain': 'test', 'cms_api_token': 'test'})
         manager.send_event_strict.assert_not_called()
 
-    def test_completed_tasks_are_excluded_from_manual_correction_choices(self):
+    def test_completed_tasks_remain_available_for_manual_push(self):
         jobs = [{'id': 'done', 'title': 'Done', 'state': 'completed', 'season': 1, 'origin': 'subscribe'},
                 {'id': 'waiting', 'title': 'Waiting', 'state': 'waiting_metadata', 'season': 1, 'origin': 'subscribe'}]
         tree, defaults = plugin_module.ui.form([], jobs, '')
@@ -155,6 +155,6 @@ class IntegrationContracts(unittest.TestCase):
                 yield x
                 yield from nodes(x.get('content', []))
         select = next(n for n in nodes(tree) if n.get('props', {}).get('model') == 'manual_job')
-        self.assertEqual([x['value'] for x in select['props']['items']], ['waiting'])
+        self.assertEqual([x['value'] for x in select['props']['items']], ['done', 'waiting'])
         self.assertFalse(defaults['cleanup_after_upload'])
         self.assertTrue(defaults['notify_cms'])

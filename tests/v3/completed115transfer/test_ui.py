@@ -166,7 +166,8 @@ class UploadReport(unittest.TestCase):
 
     def test_interval_fields_have_responsive_columns_and_explicit_vertical_spacing(self):
         form, defaults = ui.form([], [], '')
-        row = next(node for node in nodes(form) if node.get('component') == 'VRow')
+        row = next(node for node in nodes(form) if node.get('component') == 'VRow'
+                   and any(n.get('props', {}).get('model') == 'wait_days' for n in nodes(node)))
         columns = row['content']
         self.assertEqual(len(columns), 4)
         for column in columns:

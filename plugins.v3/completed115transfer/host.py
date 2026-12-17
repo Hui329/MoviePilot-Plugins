@@ -377,3 +377,106 @@ class MoviePilotGateway:
         if not active():
             raise Cancelled()
         eventmanager.send_event_strict(EventType.TransferComplete, payload, handler_id=handler)
+
+    @classmethod
+    def fallback_season(cls, title: str, season: int, media_id: str) -> dict | None:
+        """Query Bangumi public API then host DoubanChain when TMDB metadata is incomplete.
+
+        Always degrades to None on network/API errors so the primary TMDB path stays resilient.
+        """
+        if not title or season <= 0:
+            return None
+        result = cls._bangumi_season(title, season)
+        if result:
+            return result
+        return cls._douban_season(title, season)
+
+    @staticmethod
+    def _bangumi_season(title: str, season: int) -> dict | None:
+        """Best-effort exact-title lookup on Bangumi v0 public API (standard library only)."""
+        import json
+        import re
+        from datetime import date
+        from urllib.parse import urlencode
+        from urllib.request import Request, urlopen
+
+        headers = {'User-Agent': 'MoviePilot-Completed115Transfer/0.3.2', 'Content-Type': 'application/json'}
+        keyword = title if season == 1 else f'{title} 第{season}季'
+        try:
+            body = json.dumps({'keyword': keyword, 'filter': {'type': [2, 6]}}).encode('utf-8')
+            req = Request('https://api.bgm.tv/v0/search/subjects?limit=8', data=body, headers=headers, method='POST')
+            with urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+        except Exception:
+            return None
+
+        def norm(text: str) -> str:
+            return re.sub(r'[\s:：·\-—_!！?？,，.。/\\()（）\[\]【】]+', '', str(text or '')).lower()
+
+        target_norms = {norm(keyword)}
+        if season == 1:
+            target_norms.add(norm(title))
+            target_norms.add(norm(f'{title}第一季'))
+        else:
+            target_norms.add(norm(f'{title}{season}'))
+            target_norms.add(norm(f'{title}Season{season}'))
+
+        subject = None
+        for item in data.get('data') or []:
+            names = {norm(item.get('name')), norm(item.get('name_cn'))}
+            if names & target_norms:
+                subject = item
+                break
+        if not subject:
+            return None
+        subject_id = subject.get('id')
+        total = subject.get('total_episodes') or subject.get('eps') or 0
+        if not isinstance(total, int) or not 0 < total <= 1000 or not subject_id:
+            return None
+
+        dates: list[list] = []
+        try:
+            offset, episodes = 0, []
+            while offset < total:
+                qs = urlencode({'subject_id': subject_id, 'type': 0, 'limit': 100, 'offset': offset})
+                req = Request(f'https://api.bgm.tv/v0/episodes?{qs}', headers=headers)
+                with urlopen(req, timeout=8) as resp:
+                    page = json.loads(resp.read().decode('utf-8'))
+                batch = page.get('data') or []
+                if not batch:
+                    break
+                episodes.extend(batch)
+                offset += len(batch)
+                if len(batch) < 100:
+                    break
+            ep_map = {}
+            for ep in episodes:
+                num = ep.get('ep') or ep.get('sort')
+                if isinstance(num, (int, float)) and int(num) == num and 0 < int(num) <= total:
+                    ep_map[int(num)] = ep.get('airdate') or ''
+            if len(ep_map) == total:
+                parsed = []
+                for num in sorted(ep_map):
+                    air = date.fromisoformat(ep_map[num])
+                    parsed.append([num, air.isoformat()])
+                dates = parsed
+        except Exception:
+            dates = []
+        return {'required': list(range(1, total + 1)), 'dates': dates, 'source': 'bangumi'}
+
+    @staticmethod
+    def _douban_season(title: str, season: int) -> dict | None:
+        """Best-effort episode count lookup via host DoubanChain."""
+        try:
+            from app.chain.douban import DoubanChain
+            info = DoubanChain().match_doubaninfo(name=title, mtype='电视剧', season=season)
+            if not info:
+                return None
+            count = value(info, 'episodes_count') or value(info, 'total_episodes')
+            if isinstance(count, str) and count.isdigit():
+                count = int(count)
+            if isinstance(count, int) and not isinstance(count, bool) and 0 < count <= 1000:
+                return {'required': list(range(1, count + 1)), 'dates': [], 'source': 'douban'}
+        except Exception:
+            return None
+        return None

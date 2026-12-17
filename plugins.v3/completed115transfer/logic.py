@@ -150,12 +150,12 @@ def collect_files(rows: list[dict], season: int, root: str) -> list[dict]:
 
 
 def season_snapshot(seasons: list[Any], episodes: list[Any], season: int, manual_total: int = 0,
-                    manual: bool = False) -> dict:
-    """Require explicit season counts and episode identities; manual can correct TMDB."""
+                    manual: bool = False, allow_missing_dates: bool = False) -> dict:
+    """Require explicit season counts and episode identities; manual or quiet-period can handle missing dates."""
     if season <= 0:
         raise Deferred('waiting_metadata', '首版不处理第0季和特别篇')
     if manual_total:
-        return {'required': list(range(1, manual_total + 1)), 'dates': [], 'manual_total': manual_total}
+        return {'required': list(range(1, manual_total + 1)), 'dates': [], 'manual_total': manual_total, 'source': 'manual'}
     current = [s for s in seasons if value(s, 'season_number') == season]
     count = value(current[0], 'episode_count') if len(current) == 1 else None
     relevant = [e for e in episodes if value(e, 'season_number') == season]
@@ -165,14 +165,18 @@ def season_snapshot(seasons: list[Any], episodes: list[Any], season: int, manual
     if len(ids) != count or len(set(ids)) != count or any(not isinstance(e, int) or isinstance(e, bool) or e <= 0 for e in ids):
         raise Deferred('waiting_metadata', 'TMDB季总集数和单集列表不一致；可手动指定正确总集数')
     dates = []
+    missing_date = False
     if not manual:
         for episode in sorted(relevant, key=lambda e: value(e, 'episode_number')):
             try:
                 air = date.fromisoformat(value(episode, 'air_date') or '')
             except (ValueError, TypeError):
+                if allow_missing_dates:
+                    missing_date = True
+                    continue
                 raise Deferred('waiting_metadata', 'TMDB存在播出日期不明确的单集') from None
             dates.append([value(episode, 'episode_number'), air.isoformat()])
-    return {'required': sorted(ids), 'dates': dates}
+    return {'required': sorted(ids), 'dates': [] if missing_date else dates, 'source': 'tmdb'}
 
 
 def check_coverage(files: list[dict], required: set[int]) -> None:
@@ -187,8 +191,9 @@ def check_coverage(files: list[dict], required: set[int]) -> None:
 
 
 def observe(snapshot: dict, previous: dict | None, now: float, today: date,
-            wait_days: int = 3, interval_hours: int = 24) -> tuple[dict, bool, str]:
-    """Require two equal observations at least 24h apart and finale + three days."""
+            wait_days: int = 3, interval_hours: int = 24,
+            quiet_days: int = 0, latest_local_mtime: float | None = None) -> tuple[dict, bool, str]:
+    """Require two equal observations at least 24h apart and finale + wait_days (or local quiet period)."""
     signature = fingerprint(snapshot)
     previous = previous or {}
     if previous.get('fingerprint') != signature:
@@ -197,14 +202,27 @@ def observe(snapshot: dict, previous: dict | None, now: float, today: date,
         observation = dict(previous, last_seen=now)
         if now - observation['first_seen'] >= interval_hours * 3600:
             observation['checks'] = max(2, observation.get('checks', 1))
-    latest = max(date.fromisoformat(item[1]) for item in snapshot['dates'])
-    if latest > today:
-        return observation, False, f'TMDB仍有未播出的单集，最晚播出日期为{latest}'
-    if today < latest + timedelta(days=wait_days):
-        return observation, False, f'等待至{latest + timedelta(days=wait_days)}，末集播出后{wait_days}天'
+    source_labels = {'tmdb': 'TMDB', 'bangumi': 'Bangumi', 'douban': '豆瓣'}
+    source_label = source_labels.get(snapshot.get('source', 'tmdb'), 'TMDB')
+    if snapshot.get('dates'):
+        latest = max(date.fromisoformat(item[1]) for item in snapshot['dates'])
+        if latest > today:
+            return observation, False, f'{source_label}仍有未播出的单集，最晚播出日期为{latest}'
+        if today < latest + timedelta(days=wait_days):
+            return observation, False, f'等待至{latest + timedelta(days=wait_days)}，末集播出后{wait_days}天'
+        if observation['checks'] < 2:
+            return observation, False, f'等待相同季集数据的第二次复查，间隔至少{interval_hours}小时'
+        return observation, True, f'{source_label}季集数据稳定且本地齐全'
+    if quiet_days <= 0 or latest_local_mtime is None:
+        return observation, False, f'{source_label}缺少单集播出日期，且未开启本地静默期兜底'
+    elapsed = now - latest_local_mtime
+    required_seconds = quiet_days * 86400
+    if elapsed < required_seconds:
+        remaining_days = max(1, int((required_seconds - elapsed + 86399) // 86400))
+        return observation, False, f'缺少播出日期；已通过{source_label}确认本地集数齐全，等待本地静默{quiet_days}天（还需约{remaining_days}天）'
     if observation['checks'] < 2:
-        return observation, False, f'等待相同季集数据的第二次复查，间隔至少{interval_hours}小时'
-    return observation, True, '季集数据稳定且本地齐全'
+        return observation, False, f'本地已静默满{quiet_days}天，等待相同季集数据的第二次复查，间隔至少{interval_hours}小时'
+    return observation, True, f'已通过{source_label}与本地静默{quiet_days}天确认稳定且本地齐全'
 
 
 def validate_preview(preview: dict, source: dict, season: int, target_root: str) -> str:
