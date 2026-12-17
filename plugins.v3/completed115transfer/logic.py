@@ -14,7 +14,7 @@ STATE_LABELS = {
     'pending': '待检查', 'checking': '检查中', 'waiting_metadata': '等待TMDB数据',
     'waiting_complete': '等待本地集数齐全', 'waiting_stability': '等待完结复查',
     'simulated': '等待自动上传', 'transferring': '正在上传', 'verifying': '正在确认上传结果',
-    'completed': '上传完成', 'failed': '失败待重试', 'paused': '已暂停', 'cancelled': '已停止跟踪',
+    'completed': '上传完成', 'failed': '失败待重试', 'paused': '已暂停', 'cancelled': '已停止跟踪', 'archived': '无本地视频',
 }
 
 
@@ -80,6 +80,30 @@ def numbers(raw: Any, prefix: str) -> set[int]:
     return result
 
 
+def transfer_season(data: Any) -> int | None:
+    """Only unambiguous positive single-season events may bypass the timer."""
+    meta = value(data, 'meta') or {}
+    # MP MetaBase.season synthesizes S01 for TV when begin_season is None.
+    # Trust explicit fields only. A bare end_season cannot identify the season.
+    absent = object()
+    begin = value(meta, 'begin_season', absent)
+    explicit = value(meta, 'season') if begin is absent and isinstance(meta, dict) else begin
+    fields = [explicit if explicit is not absent else None, value(data, 'season'),
+              value(value(data, 'mediainfo'), 'season')]
+    if not any(x not in (None, '') for x in fields):
+        return None
+    fields.append(value(meta, 'end_season'))
+    seasons = set()
+    for raw in fields:
+        if raw in (None, ''):
+            continue
+        parsed = numbers(raw, 'S')
+        if len(parsed) != 1 or 0 in parsed:
+            return None
+        seasons.update(parsed)
+    return seasons.pop() if len(seasons) == 1 else None
+
+
 def local_file(path: str, root: str) -> Path:
     """Require a real, nonempty video inside the selected resolved library."""
     candidate, boundary = Path(path), Path(root)
@@ -110,6 +134,50 @@ def remote_path(path: str, root: str) -> str:
     return target.as_posix()
 
 
+def local_destination(row: dict) -> str | None:
+    """Share the exact same local destination rules for discovery and absence checks."""
+    item = row.get('dest_fileitem') or {}
+    if isinstance(item, str):
+        try:
+            item = json.loads(item)
+        except ValueError:
+            item = {}
+    if not isinstance(item, dict):
+        item = {}
+    if (row.get('dest_storage') or item.get('storage')) == 'local':
+        return item.get('path') or row.get('dest')
+    return None
+
+
+def library_empty_for_season(rows: list[dict], season: int, root: str) -> bool:
+    """An unreadable or empty mount or an unusable existing video is not proof of absence."""
+    try:
+        base = Path(root).resolve(strict=True)
+        if not any(base.iterdir()):
+            return False
+        for row in rows:
+            if not row.get('status') or season not in numbers(row.get('seasons'), 'S'):
+                continue
+            path = local_destination(row)
+            if not path:
+                if row.get('dest_storage') != 'u115':
+                    return False
+                continue
+            dest = Path(path)
+            if not dest.is_absolute() or '..' in dest.parts:
+                return False
+            if not dest.resolve().is_relative_to(base):
+                continue
+            try:
+                dest.lstat()
+            except FileNotFoundError:
+                continue
+            return False
+        return True
+    except (ValueError, RuntimeError, OSError):
+        return False
+
+
 def collect_files(rows: list[dict], season: int, root: str) -> list[dict]:
     """Use successful local transfer destinations, never title-only matching."""
     found: dict[str, dict] = {}
@@ -119,18 +187,7 @@ def collect_files(rows: list[dict], season: int, root: str) -> list[dict]:
         episodes = numbers(row.get('episodes'), 'E')
         if not episodes or 0 in episodes:
             continue
-        item = row.get('dest_fileitem') or {}
-        if isinstance(item, str):
-            try:
-                item = json.loads(item)
-            except ValueError:
-                item = {}
-        if not isinstance(item, dict):
-            item = {}
-        storage = row.get('dest_storage') or item.get('storage')
-        if storage != 'local':
-            continue
-        path = item.get('path') or row.get('dest')
+        path = local_destination(row)
         if not path:
             continue
         try:

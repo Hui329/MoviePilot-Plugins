@@ -227,7 +227,7 @@ class SubscriptionSync(unittest.TestCase):
     def test_local_sorting_wakes_current_subscription_but_cloud_upload_does_not(self):
         job = self.enroll()
         event = {'fileitem': {'storage': 'local'}, 'transferinfo': {'success': True,
-            'target_item': {'storage': 'local'}}, 'mediainfo': {'media_id': '123'}}
+            'target_item': {'storage': 'local'}}, 'mediainfo': {'media_id': '123'}, 'meta': {'begin_season': 1}}
         self.assertGreater(job['next_run'], 0)
         self.plugin.on_transfer_complete(Event(event))
         self.assertEqual(job['next_run'], 0)
@@ -279,6 +279,128 @@ class SubscriptionSync(unittest.TestCase):
         self.assertEqual(self.plugin._jobs[key]['state'], 'completed')
         self.assertFalse(self.plugin._jobs[key]['cleanup_requested'])
         self.assertFalse(self.gateway.history_queries[1:] or self.gateway.copied or self.gateway.detached)
+
+
+    @staticmethod
+    def local_event(meta):
+        return Event({'fileitem': {'storage': 'local'}, 'transferinfo': {
+            'success': True, 'target_item': {'storage': 'local'}}, 'mediainfo': {'media_id': '123'}, 'meta': meta})
+
+    def test_exact_season_event_leaves_first_season_untouched(self):
+        first = self.enroll()
+        self.gateway.current_subscriptions.append(self.subscription(18, season=2))
+        self.plugin.run_cycle()
+        second = next(j for j in self.plugin._jobs.values() if j['season'] == 2)
+        before = copy.deepcopy(first)
+        self.plugin.on_transfer_complete(self.local_event(types.SimpleNamespace(begin_season=2, end_season=None)))
+        self.assertEqual(second['next_run'], 0)
+        self.plugin.run_cycle()
+        self.assertEqual(first, before)
+
+    def test_unrelated_ambiguous_and_default_s01_do_not_trigger_scan(self):
+        job = self.enroll()
+        for meta in ({}, {'begin_season': 0}, {'begin_season': 1, 'end_season': 2}, {'season': 'S02'},
+                     {'end_season': 1}, types.SimpleNamespace(begin_season=None, season='S01')):
+            with self.subTest(meta=meta), patch.object(self.plugin, '_schedule') as schedule:
+                self.plugin.on_transfer_complete(self.local_event(meta))
+                schedule.assert_not_called()
+                self.assertGreater(job['next_run'], 0)
+
+    def empty_completed(self):
+        self.gateway.rows = []
+        job = self.enroll()
+        self.assertFalse(job.get('empty_since'))
+        self.gateway.current_subscriptions = []
+        self.plugin.on_subscribe_complete(Event({'subscribe_id': 17, 'subscribe_info': self.subscription()}))
+        job['next_run'] = 0
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_complete')
+        return job
+
+    def archive_empty(self):
+        job = self.empty_completed()
+        job.update(next_run=0, empty_since=job['empty_since'] - 86401)
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'archived')
+        self.assertFalse(self.gateway.queries or self.gateway.copied or self.gateway.detached or self.gateway.cms_jobs)
+        self.assertTrue(all(link.exists() and src.exists() for src, link in self.paths))
+        return job
+
+    def test_empty_archive_skips_polling_after_restart_and_resumes_on_late_transfer(self):
+        rows = self.gateway.rows
+        key = self.archive_empty()['id']
+        self.plugin.init_plugin(self.config)
+        job = self.plugin._jobs[key]
+        self.gateway.history_queries.clear()
+        self.plugin.run_cycle()
+        self.assertFalse(self.gateway.history_queries)
+        self.plugin.on_transfer_complete(self.local_event({'begin_season': 2}))
+        self.assertEqual(job['state'], 'archived')
+        self.gateway.rows = rows
+        self.plugin.on_transfer_complete(self.local_event({'begin_season': 1}))
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_stability')
+        self.assertFalse(self.gateway.copied)
+
+    def test_scan_reopens_empty_archive_but_replay_does_not(self):
+        job = self.archive_empty()
+        self.plugin.on_subscribe_complete(Event({'subscribe_id': 17, 'subscribe_info': self.subscription()}))
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'archived')
+        self.plugin.api_scan()
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_complete')
+
+    def test_no_archive_before_grace_or_for_active_or_partially_local(self):
+        rows = self.gateway.rows
+        job = self.empty_completed()
+        job.update(next_run=0, empty_since=job['empty_since'] - 86300)
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_complete')
+        job.update(next_run=0, empty_since=job['empty_since'] - 200)
+        self.gateway.rows = rows[:1]
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_complete')
+        self.assertFalse(job.get('empty_since'))
+        self.assertEqual(job['required_episodes'], [1, 2, 3])
+
+    def test_missing_library_empty_mount_and_invalid_file_do_not_prove_absence(self):
+        row = self.gateway.rows[0]
+        self.assertFalse(logic.library_empty_for_season([], 1, str(self.library / 'missing')))
+        for src, link in self.paths:
+            link.unlink()
+        self.assertFalse(logic.library_empty_for_season([row], 1, str(self.library)))
+        (self.library / 'unrelated').touch()
+        self.assertTrue(logic.library_empty_for_season([row], 1, str(self.library)))
+        self.paths[0][1].touch()
+        self.assertFalse(logic.library_empty_for_season([row], 1, str(self.library)))
+
+    def test_archive_switch_and_new_subscription_restore_checking(self):
+        job = self.archive_empty()
+        self.gateway.current_subscriptions = [self.subscription(18)]
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_complete')
+        self.assertFalse(job.get('empty_since'))
+        self.gateway.current_subscriptions = []
+        self.plugin.init_plugin(dict(self.config, auto_archive_empty=False))
+        self.plugin._jobs[job['id']]['next_run'] = 0
+        self.plugin.run_cycle()
+        self.assertFalse(self.plugin._jobs[job['id']].get('empty_since'))
+
+    def test_explicit_stop_persists_and_resubscription_preserves_history(self):
+        job = self.enroll()
+        self.assertTrue(self.plugin.api_stop({'job_id': job['id'], 'confirm': True})['success'])
+        self.plugin.on_transfer_complete(self.local_event({'begin_season': 1}))
+        self.plugin.api_scan()
+        self.plugin.run_cycle()
+        self.assertTrue(job['tracking_stopped'])
+        self.gateway.current_subscriptions = [self.subscription(18)]
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_stability')
+        self.plugin.init_plugin(self.config)
+        self.assertEqual(len(self.plugin._archives), 1)
+        self.assertTrue(self.plugin._archives[0]['tracking_stopped'])
+        self.assertEqual(self.plugin._archives[0]['tracking_message'], '用户手动停止跟踪')
 
 
 class SubscriptionQueryContract(unittest.TestCase):

@@ -19,7 +19,7 @@ from .cleanup import build_plan, execute_plan, prune_empty
 from .logic import (
     BUSY_STATES, Cancelled, Deferred, check_coverage, collect_files, directory_key,
     file_signature, fingerprint, job_key, local_file, observe, plain,
-    season_snapshot, validate_preview, value,
+    season_snapshot, validate_preview, value, transfer_season, library_empty_for_season,
 )
 from .ui import DEFAULTS, form, page
 
@@ -30,7 +30,7 @@ class Completed115Transfer(_PluginBase):
     plugin_name = '完结剧集转存115'
     plugin_desc = '同步当前及新增电视剧订阅，按季判断完结后仅上传视频至115；删除订阅停止跟踪，支持按季清理及CMS联动。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.3.1'
+    plugin_version = '0.4.0'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100
@@ -44,6 +44,7 @@ class Completed115Transfer(_PluginBase):
         self._enabled = False
         self._generation = 0
         self._jobs: dict[str, dict] = {}
+        self._archives: list[dict] = []
         self._events: dict[str, dict] = {}
         self._subscriptions: dict[str, dict] = {}
         self._subscription_revision = 0
@@ -67,7 +68,7 @@ class Completed115Transfer(_PluginBase):
         result.pop('include_sidecar', None)
         for key in ('enabled', 'watch_subscriptions',
                     'notify', 'onlyonce', 'retry_failed', 'manual_confirm', 'manual_push', 'manual_stop',
-                    'enable_fallback_metadata', 'cleanup_after_upload', 'notify_cms'):
+                    'auto_archive_empty', 'enable_fallback_metadata', 'cleanup_after_upload', 'notify_cms'):
             if not isinstance(result[key], bool):
                 raise ValueError(f'{key}必须为布尔值，请重新保存插件配置')
         for key, lower, upper in (
@@ -98,9 +99,12 @@ class Completed115Transfer(_PluginBase):
             with self._state_lock:
                 self._config = normalized
                 self._jobs = copy.deepcopy(state.get('jobs', {}))
+                self._archives = copy.deepcopy(state.get('archives', []))
                 self._events = copy.deepcopy(state.get('events', {}))
                 self._subscriptions = copy.deepcopy(state.get('subscriptions', {}))
                 self._subscription_revision += 1
+                if not isinstance(self._archives, list) or not all(isinstance(x, dict) for x in self._archives):
+                    raise ValueError('订阅历史格式错误，已停止并保留原数据')
                 if not all(isinstance(x, dict) for x in (self._jobs, self._events, self._subscriptions)):
                     raise ValueError('任务记录损坏，已停止并保留原数据')
                 if 'subscriptions' not in state:
@@ -182,7 +186,7 @@ class Completed115Transfer(_PluginBase):
             if token is not None and not self._active(token):
                 raise Cancelled()
             self.save_data('state', {
-                'schema_version': 1, 'jobs': copy.deepcopy(self._jobs),
+                'schema_version': 1, 'jobs': copy.deepcopy(self._jobs), 'archives': copy.deepcopy(self._archives),
                 'events': copy.deepcopy(self._events), 'scan_requested': self._scan_requested,
                 'scan_revision': self._scan_revision,
                 'subscriptions': copy.deepcopy(self._subscriptions),
@@ -244,6 +248,7 @@ class Completed115Transfer(_PluginBase):
         """Return a detached report that cannot mutate worker state."""
         with self._state_lock:
             return self._response(True, '', {'jobs': copy.deepcopy(list(self._jobs.values())),
+                    'archives': copy.deepcopy(self._archives),
                     'pending_subscriptions': copy.deepcopy(list(self._events.values())),
                     'subscriptions': copy.deepcopy(list(self._subscriptions.values())),
                     'enabled': self._enabled, 'error': self._error})
@@ -284,7 +289,7 @@ class Completed115Transfer(_PluginBase):
             if push_current and job['state'] == 'completed':
                 updates['cms_notify'] = {'state': 'pending', 'attempts': 0, 'next_run': 0,
                                          'message': '等待手动补传完成后通知CMS'}
-            job.update(updates)
+            job.update(updates, empty_since=None)
             self._persist()
         return self._response(True, '已触发手动推送，检查当前本地视频后自动上传' if push_current
                               else '已确认，文件检查通过后自动上传', {'job_id': job_id})
@@ -562,17 +567,31 @@ class Completed115Transfer(_PluginBase):
                 or value(source, 'storage') != 'local'):
             return  # Ignore our own u115 uploads; don't create per-episode upload loops.
         identity = self._gateway.identity(value(data, 'mediainfo', {}))
+        season = transfer_season(data)
+        if not identity or not season or not self._config['watch_subscriptions']:
+            return
         with self._state_lock:
-            waiting = identity and any(x.get('media_id') == identity[1] and x.get('status') in ('active', 'completed')
-                                       for x in self._subscriptions.values())
-            if waiting:
-                for job in self._jobs.values():
-                    if (job['media_id'] == identity[1] and not job.get('tracking_stopped')
-                            and job['state'] in ('pending', 'waiting_metadata', 'waiting_complete', 'waiting_stability')):
-                        job['next_run'] = 0
-                self._persist(self._generation)
-        if waiting:
-            self._schedule()
+            if not self._has_tracking({'media_id': identity[1], 'season': season}):
+                return
+            for job in self._jobs.values():
+                if (job.get('origin') != 'subscribe' or job['media_id'] != identity[1]
+                        or job['season'] != season or job.get('tracking_stopped')):
+                    continue
+                if job['state'] in ('pending', 'waiting_metadata', 'waiting_complete', 'waiting_stability', 'archived'):
+                    job.update(next_run=0, empty_since=None)
+                    if job['state'] == 'archived':
+                        job.update(state='pending', message='本季有新入库，重新检查')
+            self._persist(self._generation)
+        self._schedule()
+
+    @staticmethod
+    def _new_job(key: str, media_id: str, season: int, source_key: str, title: str, origin: str,
+                 cleanup_requested: bool) -> dict:
+        return {'id': key, 'media_source': 'themoviedb', 'media_id': media_id,
+                'season': season, 'source_key': source_key, 'title': title or media_id, 'origin': origin,
+                'state': 'pending', 'message': '待检查', 'manual': False, 'manual_total': 0, 'manual_push': False,
+                'attempts': 0, 'next_run': 0, 'created_at': time.time(), 'updated_at': time.time(),
+                'files': [], 'manifest': [], 'observation': {}, 'cleanup_requested': cleanup_requested}
 
     def _enqueue(self, media_id: str, season: int, source_key: str, title: str, origin: str, token: int,
                  cleanup_requested: bool = False) -> str:
@@ -582,23 +601,18 @@ class Completed115Transfer(_PluginBase):
             if not self._active(token) or not self._has_tracking({'media_id': media_id, 'season': season}):
                 raise Cancelled()
             if key not in self._jobs:
-                self._jobs[key] = {'id': key, 'media_source': 'themoviedb', 'media_id': media_id,
-                    'season': season, 'source_key': source_key, 'title': title or media_id, 'origin': origin,
-                    'state': 'pending', 'message': '待检查', 'manual': False, 'manual_total': 0, 'manual_push': False,
-                    'attempts': 0, 'next_run': 0, 'created_at': time.time(), 'updated_at': time.time(),
-                    'files': [], 'manifest': [], 'observation': {}, 'cleanup_requested': cleanup_requested}
+                self._jobs[key] = self._new_job(key, media_id, season, source_key, title, origin, cleanup_requested)
                 self._persist(token)
             elif origin == 'subscribe' and (self._jobs[key].get('origin') != 'subscribe'
+                                            or self._jobs[key].get('tracking_stopped')
                                             or self._jobs[key]['state'] == 'cancelled'):
-                # A current subscription or normal completion can re-admit a
-                # stopped season, but must repeat all admission checks.
-                self._jobs[key].update(origin='subscribe', title=title or self._jobs[key]['title'],
-                    state='pending', message='已同步电视剧订阅，准备检查本季', manual=False,
-                    manual_total=0, manual_push=False, attempts=0, next_run=0, files=[], manifest=[], observation={},
-                    updated_at=time.time(), cleanup_requested=cleanup_requested, tracking_stopped=False)
-                self._persist(token)
-            elif self._jobs[key].get('tracking_stopped'):
-                self._jobs[key].update(tracking_stopped=False, tracking_message='', updated_at=time.time())
+                # Keep the terminated enrollment read-only. Never resume an old cleanup
+                # plan, manual override or CMS notification on a new subscription.
+                previous = self._jobs[key]
+                if previous.get('origin') == 'subscribe':
+                    self._archives.append(copy.deepcopy(previous))
+                previous.clear()
+                previous.update(self._new_job(key, media_id, season, source_key, title, origin, cleanup_requested))
                 self._persist(token)
         return key
 
@@ -654,6 +668,7 @@ class Completed115Transfer(_PluginBase):
                 self._persist(token)
             with self._state_lock:
                 keys = list(self._jobs)
+            active_seasons = {(x['media_id'], x['season']) for x in subscriptions if x.get('status') == 'active'}
             for key in keys:
                 if not self._active(token):
                     raise Cancelled()
@@ -666,6 +681,12 @@ class Completed115Transfer(_PluginBase):
                     self._process_cleanup(job, directories, cfg, token)
                     self._process_cms(job, cfg, token)
                     continue
+                if job['state'] == 'archived':
+                    if (cfg['auto_archive_empty'] and not scan_requested
+                            and (job['media_id'], job['season']) not in active_seasons):
+                        continue
+                    job = self._update_job(key, token, state='pending', empty_since=None,
+                                           message='重新检查本季本地视频', next_run=0)
                 if job.get('next_run', 0) > time.time():
                     continue
                 if job['media_id'] not in history_cache:
@@ -706,7 +727,23 @@ class Completed115Transfer(_PluginBase):
             target = self._gateway.target_directory(cfg.get(f"target_{job['source_key']}") or cfg['target_directory'], directories)
             relevant = [h for h in histories if self._gateway.identity(h) == ('themoviedb', job['media_id'])]
             files = collect_files(relevant, job['season'], source['library_path'])
-            self._update_job(key, token, files=files)
+            self._update_job(key, token, files=files, required_episodes=[])
+            if (not files and cfg['auto_archive_empty'] and not job.get('manual')
+                    and not job.get('manifest') and not job.get('attempts')
+                    and library_empty_for_season(relevant, job['season'], source['library_path'])):
+                with self._state_lock:
+                    statuses = {x['status'] for x in self._subscriptions.values()
+                                if x.get('media_id') == job['media_id'] and x.get('season') == job['season']}
+                    if 'completed' in statuses and 'active' not in statuses:
+                        since = self._jobs[key].get('empty_since') or now
+                        if now - since >= 86400:
+                            self._update_job(key, token, state='archived', next_run=0, observation={},
+                                             message='MP 订阅已完成，间隔至少 24 小时复查仍无本地视频，未核验 115')
+                            return
+                        self._update_job(key, token, empty_since=since, observation={})
+                        raise Deferred('waiting_complete', '订阅已完成，等待本地整理，24 小时后复查是否归档')
+            if job.get('empty_since'):
+                self._update_job(key, token, empty_since=None)
             if job.get('manual_push'):
                 if not files:
                     raise Deferred('waiting_complete', '所选本地库中没有可用的已整理视频')
@@ -734,6 +771,7 @@ class Completed115Transfer(_PluginBase):
                         if not fallback.get('dates') and not cfg.get('quiet_days', 0):
                             raise
                         snapshot = fallback
+                self._update_job(key, token, required_episodes=snapshot['required'])
                 check_coverage(files, set(snapshot['required']))
                 required_episodes = snapshot['required']
             for item in files:
@@ -954,7 +992,7 @@ class Completed115Transfer(_PluginBase):
     def get_page(self) -> list[dict]:
         """Render a detached status and manifest report with state-scoped actions."""
         with self._state_lock:
-            return page(copy.deepcopy(list(self._jobs.values())), self._error,
+            return page(copy.deepcopy(list(self._jobs.values()) + self._archives), self._error,
                         copy.deepcopy(list(self._events.values())),
                         plugin_id=self.__class__.__name__, enabled=self._enabled,
                         subscriptions=copy.deepcopy(list(self._subscriptions.values())))

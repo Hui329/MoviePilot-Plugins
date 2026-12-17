@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 
 from .logic import STATE_LABELS, directory_key
 
 DEFAULTS = {
-    'enabled': False, 'watch_subscriptions': True,
+    'enabled': False, 'watch_subscriptions': True, 'auto_archive_empty': True,
     'source_directories': [], 'target_directory': '', 'wait_days': 3, 'quiet_days': 14,
     'enable_fallback_metadata': True,
     'check_interval_minutes': 60, 'retry_interval_minutes': 60, 'max_retries': 3,
@@ -53,8 +54,6 @@ def _format_message(message: str) -> str:
 
     def replace_list(match: re.Match) -> str:
         nums = [int(x) for x in re.findall(r'\d+', match.group(1))]
-        if len(nums) <= 5:
-            return match.group(0)
         return f'{_compress_episodes(nums)}（共{len(set(nums))}集）'
 
     return re.sub(r'\[(\d+(?:,\s*\d+)+)\]', replace_list, message)
@@ -111,29 +110,10 @@ def _state_color(job: dict) -> str:
         'verifying': 'info',
         'failed': 'error',
         'paused': 'error',
-        'waiting_complete': 'warning',
+        'waiting_complete': 'primary',
         'waiting_metadata': 'warning',
         'waiting_stability': 'warning',
     }.get(job.get('state', 'pending'), 'primary')
-
-
-def _cleanup_color(state: str | None) -> str:
-    return {
-        'completed': 'success',
-        'running': 'info',
-        'pending': 'warning',
-        'failed': 'error',
-        'paused': 'error',
-    }.get(state or 'disabled', 'default')
-
-
-def _cms_color(state: str | None) -> str:
-    return {
-        'sent': 'success',
-        'pending': 'warning',
-        'failed': 'error',
-        'paused': 'error',
-    }.get(state or 'pending', 'default')
 
 
 def _job_local_count(job: dict) -> int:
@@ -202,6 +182,9 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
                     switch('notify_cms', '整季上传后联动已配置的CMS通知V3'),
                 ]},
             ]},
+            switch('auto_archive_empty', '自动归档已完成订阅中没有本地视频的任务'),
+            {'component': 'div', 'props': {'class': 'text-caption text-medium-emphasis'},
+             'text': '间隔至少 24 小时复查仍为空才归档。该季有新入库时自动恢复，不计为 115 上传成功。'},
             _alert('仅上传视频文件，不上传字幕、海报、NFO，也不刮削。CMS联动沿用CMS通知V3的配置及等待机制；'
                    '全部视频确认完整后通知。若启用清理，则等本季清理完成后再通知，不额外填写密钥。',
                    **{'class': 'mt-3'}),
@@ -299,7 +282,7 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
                 ]},
             ]},
             _alert('立即同步MP当前电视剧订阅并检查已有任务，不扫描全部历史、不跳过等待条件。手动删除后停止跟踪，'
-                   'MP正常完成后继续等待完结。重试只重置仍在跟踪的失败任务；上传已完成时只重试清理或CMS联动，不重新上传。',
+                   '自动归档的空季可通过立即同步重新检查。重试只重置仍在跟踪的失败任务；上传已完成时只重试清理或CMS联动，不重新上传。',
                    **{'class': 'mt-3'}),
         ], subtitle='保存后立即触发，开关自动复位', icon='mdi-lightning-bolt-outline'),
     ]
@@ -314,7 +297,7 @@ def state_label(job: dict) -> str:
     """Present upload outcomes without exposing internal preparation phases."""
     if job.get('origin') == 'history':
         return '已停用'
-    if job.get('tracking_stopped') and job.get('state') != 'completed':
+    if job.get('tracking_stopped'):
         return '已停止跟踪'
     labels = {'pending': '等待自动检查', 'checking': '检查完结条件',
               'simulated': '等待自动处理', 'transferring': '上传中', 'verifying': '上传中',
@@ -342,162 +325,182 @@ def file_result(job: dict, item: dict) -> str:
     return '检查中' if state == 'checking' else '等待自动处理'
 
 
-def _stat_card(title: str, value_text: str, color: str, icon: str, subtitle: str = '') -> dict:
-    """Render one compact KPI overview card at the top of the report page."""
-    body = [
-        {'component': 'div', 'props': {'class': 'd-flex align-center justify-space-between mb-1'}, 'content': [
-            {'component': 'span', 'props': {'class': 'text-caption text-medium-emphasis'}, 'text': title},
-            {'component': 'VIcon', 'props': {'icon': icon, 'color': color, 'size': 'small'}},
-        ]},
-        {'component': 'div', 'props': {'class': f'text-h6 font-weight-bold text-{color}'}, 'text': value_text},
-    ]
-    if subtitle:
-        body.append({'component': 'div', 'props': {'class': 'text-caption text-medium-emphasis mt-1'}, 'text': subtitle})
-    return {'component': 'VCol', 'props': {'cols': 6, 'md': 3}, 'content': [
-        {'component': 'VCard', 'props': {'variant': 'tonal', 'color': color, 'rounded': 'lg', 'class': 'pa-3 h-100'},
-         'content': body},
-    ]}
+# PageRender has no shared v-model. Use native radio groups and disclosures,
+# scoped to the report. No scripts, remote assets, or interpolated HTML.
+_REPORT_CSS = """
+.c115 { container-type:inline-size; padding-bottom:4rem; line-height:1.55 }
+.c115 .topline,.c115 .heading,.c115 .info {display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
+.c115 .topline {font-size:.875rem;margin-bottom:10px}
+.c115 .heading {justify-content:space-between}
+.c115 .title {font-size:1.04rem;font-weight:600;overflow-wrap:anywhere;flex:1 1 130px}
+.c115 .tabs {display:flex;border-bottom:1px solid rgba(var(--v-theme-on-surface),.15);margin-bottom:16px}
+.c115 .tabs label {display:flex;position:relative;align-items:center;justify-content:center;gap:8px;min-height:46px;
+  padding:0 16px;cursor:pointer;font-weight:600;font-size:.94rem;border-bottom:3px solid transparent}
+.c115 .tabs input {position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.c115 .tabs label:has(:checked) {border-color:rgb(var(--v-theme-primary))}
+.c115 .tabs label:has(:focus-visible),.c115 summary:focus-visible {outline:2px solid currentColor;outline-offset:1px}
+.c115 .tabs label:hover,.c115 summary:hover {background:rgba(var(--v-theme-on-surface),.045)}
+.c115 .count {border-radius:6px;background:rgba(var(--v-theme-on-surface),.08);padding:0 7px;font-size:.8rem}
+.c115 .past,.c115:has(.past-choice:checked) .current {display:none}
+.c115:has(.past-choice:checked) .past {display:block}
+.c115 .grid {display:grid;gap:14px;grid-template-columns:repeat(auto-fill,minmax(min(325px,100%),1fr));align-items:stretch}
+.c115 .grid:has(details[open]) {align-items:start}
+.c115 .season {border:1px solid rgba(var(--v-theme-on-surface),.15);border-radius:14px;min-width:0;overflow:hidden;
+  background:rgba(var(--v-theme-on-surface),.022)}
+.c115 .info {font-size:.875rem;justify-content:space-between;margin-top:10px}
+.c115 .note {font-size:.86rem;overflow-wrap:anywhere;margin-top:8px;opacity:.85}
+.c115 summary {cursor:pointer;list-style:none;padding:14px 16px;min-height:48px}
+.c115 summary::-webkit-details-marker {display:none}
+.c115 .more {font-size:.8rem;white-space:nowrap;opacity:.84}
+.c115 .more::after {content:"⌄";display:inline-block;margin-left:6px}
+.c115 details[open] .more::after {transform:rotate(180deg)}
+.c115 .body {border-top:1px solid rgba(var(--v-theme-on-surface),.12);padding:12px 16px;font-size:.86rem;overflow-wrap:anywhere}
+.c115 .season {container-type:inline-size}
+.c115 .body table {table-layout:fixed;width:100%}
+.c115 .body tr>:nth-child(2) {width:18%}
+.c115 .body tr>:last-child {width:31%}
+.c115 .body tr>* {padding:6px!important;white-space:normal!important;overflow-wrap:anywhere;font-size:.8rem}
+@container (max-width:460px) {
+ .c115 .body thead {display:none}
+ .c115 .body tr {display:grid;grid-template-columns:1fr 2fr;border-bottom:1px solid rgba(var(--v-theme-on-surface),.15)}
+ .c115 .body tr>td:nth-child(n) {border:0!important;width:auto;height:auto!important;padding:3px!important}
+ .c115 .body tr>td:first-child {grid-column:1/-1;word-break:break-all}
+ .c115 .body tr>td:nth-child(2)::before {content:"集号 "}
+ .c115 .body tr>td:last-child {text-align:right;opacity:.85}
+}
+@container (max-width:420px) {.c115 .tabs label {flex:1;padding:0 3px}.c115 summary {padding:12px}}
+"""
+
+
+def _el(tag, text='', children=None, cls='', **props):
+    if cls:
+        props['class'] = cls
+    node = {'component': tag, 'props': props}
+    if text:
+        node['text'] = text
+    if children:
+        node['content'] = children
+    return node
+
+
+def _history(job: dict) -> bool:
+    if job.get('tracking_stopped') or job.get('origin') == 'history' or job['state'] in ('cancelled', 'archived'):
+        return True
+    if job['state'] != 'completed':
+        return False
+    # Keep actionable cleanup and CMS errors visible even after upload.
+    return all((job.get(k) or {}).get('state') in (None, 'sent', 'completed', 'disabled')
+               for k in ('cleanup', 'cms_notify'))
+
+
+def _card(job: dict) -> dict:
+    state = job['state']
+    stopped = job.get('tracking_stopped') or state == 'cancelled'
+    uploading = state in UPLOAD_STATES or (stopped and bool(job.get('manifest')))
+    files = job.get('files') or []
+    items = (job.get('manifest') or files) if uploading else files
+    done = sum(bool(i.get('verified')) for i in items)
+    label = state_label(job)
+    color = _state_color(job)
+    if state == 'archived':
+        color = 'default'
+    if state == 'waiting_complete' and job.get('empty_since'):
+        label = '等待本地入库'
+    summary = '尚未发现本地视频'
+    progress = None
+    if uploading and items and job.get('origin') != 'history':
+        summary = f'已完成{done}/{len(items)}个视频'
+        progress = done / len(items)
+    elif items:
+        summary = f'本地{len(items)}个视频'
+        required = set(job.get('required_episodes') or [])
+        if required:
+            have = {e for item in items for e in item.get('episodes', [])} & required
+            summary = f'已入库 {len(have)} / {len(required)} 集'
+            progress = len(have) / len(required)
+    if state == 'archived':
+        summary = '自动归档'
+    title = f"{job['title']} · 第{job['season']}季"
+    header = [_el('div', children=[_el('span', title, cls='title'), _chip(label, color, **{'class': 'ma-0'})],
+                  cls='heading'),
+              _el('div', children=[_el('span', summary), _el('span', '明细', cls='more')], cls='info')]
+    if progress is not None:
+        header.append(_el('VProgressLinear', cls='mt-2', color=color, height=5, rounded=True,
+                          **{'model-value': round(progress * 100), 'aria-label': summary}))
+    message = ''
+    if stopped:
+        message = job.get('tracking_message') or '已停止跟踪，保留原有记录'
+    elif job.get('origin') == 'history':
+        message = '旧版全库扫描任务已停用'
+    elif state in ('waiting_metadata', 'waiting_complete', 'waiting_stability', 'failed', 'paused', 'archived'):
+        message = _format_message(job.get('message', ''))
+    if message.startswith('本地缺少目标集号：'):
+        message = message.replace('本地缺少目标集号：', '缺集  ')
+    if message:
+        header.append(_el('div', message, cls='note' + (' text-error' if state in ('failed', 'paused') else '')))
+    body = []
+    if job.get('updated_at'):
+        stamp = datetime.fromtimestamp(job['updated_at']).strftime('%Y-%m-%d %H:%M')
+        body.append(_el('div', f'更新于 {stamp}', cls='text-medium-emphasis'))
+    if job.get('manual_push'):
+        body.append(_chip('手动推送'))
+    if state == 'completed':
+        cleanup, cms = job.get('cleanup') or {}, job.get('cms_notify') or {}
+        labels = {'pending': '等待本地清理', 'running': '本地清理中', 'completed': '本地清理完成',
+                  'failed': '清理失败待重试', 'paused': '清理已暂停', 'disabled': '本地文件保留'}
+        status = labels.get(cleanup.get('state'), '本地文件保留')
+        plan = (cleanup.get('plan') or {}).get('files') or []
+        if plan:
+            status += f" · 已清理{sum(x.get('state') == 'deleted' for x in plan)}/{len(plan)}个本地文件"
+        if cms:
+            status += ' · ' + {'sent': '已通知 CMS', 'failed': 'CMS 通知失败', 'paused': 'CMS 通知暂停'}.get(
+                cms.get('state'), '等待通知 CMS')
+        header.append(_el('div', status, cls='note' if _history(job) else 'note text-warning'))
+        for data in (cleanup, cms):
+            if data.get('message') and data.get('state') != 'disabled':
+                body.append(_el('div', data['message'], cls='mb-2'))
+    if items:
+        rows = [_el('tr', children=[
+            _el('td', str(i.get('source') or '').replace(chr(92), '/').rsplit('/', 1)[-1] or '未命名视频'),
+            _el('td', ','.join(map(str, i.get('episodes', [])))), _el('td', file_result(job, i))
+        ]) for i in items]
+        table = {'fixed-header': True, 'height': '300px'} if len(items) > 6 else {}
+        body.append(_el('VTable', density='compact', hover=True, **table, children=[
+            _el('thead', children=[_el('tr', children=[_el('th', x) for x in ('文件', '集号', '上传状态')])]),
+            _el('tbody', children=rows)]))
+    elif not body:
+        body.append(_el('div', '暂无视频明细'))
+    return _el('details', cls='season', children=[
+        _el('summary', children=header), _el('div', cls='body', children=body)])
 
 
 def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None = None,
          plugin_id: str = 'Completed115Transfer', enabled: bool = False,
          subscriptions: list[dict] | None = None) -> list[dict]:
-    """Display automatic upload progress and outcomes in a clean read-only dashboard."""
-    completed_jobs = sum(1 for j in jobs if j.get('state') == 'completed')
-    active_jobs = sum(1 for j in jobs if j.get('origin') == 'subscribe' and not j.get('tracking_stopped')
-                      and j.get('state') not in ('completed', 'cancelled'))
-    failed_jobs = sum(1 for j in jobs if j.get('origin') == 'subscribe' and not j.get('tracking_stopped')
-                      and j.get('state') in ('failed', 'paused'))
-    active_subs = sum(x.get('status') == 'active' for x in (subscriptions or []))
-    finished_subs = sum(x.get('status') == 'completed' for x in (subscriptions or []))
-
-    content: list[dict] = [
-        {'component': 'VRow', 'props': {'class': 'mb-3'}, 'content': [
-            _stat_card('插件状态', '运行中' if enabled else '未启用',
-                       'success' if enabled else 'warning',
-                       'mdi-check-circle-outline' if enabled else 'mdi-pause-circle-outline'),
-            _stat_card('订阅跟踪', f'{active_subs + finished_subs} 项', 'primary', 'mdi-television-classic',
-                       f'正在订阅：{active_subs}项 · 正常完成后继续处理：{finished_subs}项'
-                       if subscriptions else '同步当前及新增电视剧订阅'),
-            _stat_card('待处理 / 进行中', f'{active_jobs} 季',
-                       'error' if failed_jobs else 'info', 'mdi-cloud-sync-outline',
-                       f'其中 {failed_jobs} 季待重试/已暂停' if failed_jobs else '自动完结判断或上传中'),
-            _stat_card('累计转存', f'{completed_jobs} 季', 'success', 'mdi-cloud-check-outline',
-                       '仅上传视频，不刮削'),
-        ]},
-        _alert('同步MP当前及新增电视剧订阅；手动删除后停止跟踪，正常完成后继续等待完结。'
-               '本季确认完结且本地视频齐全后仅上传视频至115，不刮削；也可在插件设置中手动推送当前本地视频。'
-               '上传记录在本插件及插件日志中，不写入MP整理历史。清理仅对已启用清理的新任务执行，重新打开详情可查看进度。',
-               **{'class': 'mb-4'}),
-    ]
-    if error:
-        content.append(_alert(error, 'error', **{'class': 'mb-4'}))
-    if not enabled:
-        content.append(_alert('插件当前未启用，启用后会自动处理符合条件的订阅任务。', 'warning', **{'class': 'mb-4'}))
-    if pending_subscriptions:
-        content.append(section('订阅已完成，等待本地整理完成', [
-            {'component': 'div', 'props': {'class': 'd-flex flex-wrap'}, 'content': [
-                _chip(f"{item['title']} · 第{item['season']}季", color='info', icon='mdi-clock-outline')
-                for item in pending_subscriptions
-            ]},
-        ], icon='mdi-hourglass-empty'))
-    if not jobs:
-        content.append(_alert('暂无任务。启用后会同步MP当前电视剧订阅，新增订阅自动加入。', 'info'))
-
+    """Render the current queue and independently browsable, read-only season history."""
+    current, past = [], []
     for job in sorted(jobs, key=lambda j: j.get('updated_at', 0), reverse=True):
-        uploading = job['state'] in UPLOAD_STATES
-        # A prior attempt's manifest is retained for history, but it does not
-        # describe the current local files until a new upload attempt is ready.
-        items = (job.get('manifest') or job.get('files') or []) if uploading else (job.get('files') or [])
-        completed = sum(bool(item.get('verified')) for item in items) if uploading else 0
-        summary = state_label(job)
-        if items:
-            if job.get('origin') != 'history' and uploading:
-                summary += f' · 已完成{completed}/{len(items)}个视频'
-            else:
-                summary += f' · 本地{len(items)}个视频'
-        elif job.get('origin') != 'history':
-            summary += ' · 尚未发现本地视频'
-
-        rows = [{'component': 'tr', 'content': [
-            {'component': 'td', 'text': str(item.get('source', '')).replace('\\', '/').rsplit('/', 1)[-1] or '未命名视频',
-             'props': {'class': 'text-break'}},
-            {'component': 'td', 'text': ','.join(map(str, item.get('episodes', [])))},
-            {'component': 'td', 'text': file_result(job, item)},
-        ]} for item in items]
-
-        color = _state_color(job)
-        header_badges: list[dict] = []
-        if job.get('manual_push'):
-            header_badges.append(_chip('手动推送', color='primary', icon='mdi-hand-pointing-right'))
-        header_badges.append(_chip(state_label(job), color=color, **{'class': 'mb-0'}))
-        badge_group = {'component': 'div', 'props': {'class': 'd-flex align-center flex-wrap'}, 'content': header_badges}
-
-        details: list[dict] = [
-            {'component': 'div', 'props': {'class': 'text-body-2 font-weight-medium mb-2'}, 'text': summary},
-        ]
-
-        if job.get('origin') != 'history' and uploading and items:
-            percent = round(completed * 100 / len(items))
-            details.append({'component': 'VProgressLinear', 'props': {
-                'model-value': percent, 'color': color, 'height': 8, 'rounded': True, 'class': 'mb-3',
-            }})
-
-        if job.get('tracking_stopped'):
-            details.append(_alert('订阅已移除，已停止跟踪；已上传的文件和记录保留。', 'warning', **{'class': 'mb-3'}))
-
-        cleanup = job.get('cleanup') or {}
-        if job['state'] == 'completed':
-            cms = job.get('cms_notify') or {}
-            labels = {'pending': '等待本地清理', 'running': '本地清理中', 'completed': '本地清理完成',
-                      'failed': '上传完成，清理失败待重试', 'paused': '上传完成，清理已暂停', 'disabled': '本地文件保留'}
-            label = labels.get(cleanup.get('state'), '本地文件保留')
-            plan = cleanup.get('plan') or {}
-            files = plan.get('files') or []
-            progress = f" · 已清理{sum(x.get('state') == 'deleted' for x in files)}/{len(files)}个本地文件" if files else ''
-            post_chips = [_chip(label + progress, color=_cleanup_color(cleanup.get('state')), icon='mdi-broom')]
-            if cms:
-                post_chips.append(_chip(cms.get('message') or '等待CMS联动',
-                                        color=_cms_color(cms.get('state')), icon='mdi-bell-ring-outline'))
-            details.append({'component': 'div', 'props': {'class': 'd-flex flex-wrap mb-2'}, 'content': post_chips})
-            if cleanup.get('message') and cleanup.get('state') != 'disabled':
-                details.append({'component': 'div', 'props': {'class': 'text-caption text-medium-emphasis mb-2'},
-                                'text': cleanup['message']})
-
-        if job.get('origin') == 'history':
-            details.append(_alert('旧版全库扫描任务已停用，仅跟踪当前及正常完成的电视剧订阅。', 'info', **{'class': 'mb-3'}))
-        elif job['state'] in ('waiting_metadata', 'waiting_complete', 'waiting_stability', 'failed', 'paused') and job.get('message'):
-            alert_type = 'error' if job['state'] in ('failed', 'paused') else 'warning'
-            details.append(_alert(_format_message(job['message']), alert_type, **{'class': 'mb-3'}))
-
-        if rows:
-            table_props: dict = {'density': 'compact', 'hover': True, 'class': 'rounded-lg'}
-            if len(rows) > 6:
-                table_props.update({'fixed-header': True, 'height': '320px'})
-            panel_title = (
-                f'展开视频明细（已确认 {completed}/{len(rows)} 个视频）'
-                if job.get('origin') != 'history' and uploading
-                else f'展开视频明细（共 {len(rows)} 个视频）'
-            )
-            details.append({
-                'component': 'VExpansionPanels',
-                'props': {'variant': 'accordion', 'class': 'mt-2'},
-                'content': [{
-                    'component': 'VExpansionPanel',
-                    'props': {'rounded': 'lg'},
-                    'content': [
-                        {'component': 'VExpansionPanelTitle', 'props': {'class': 'text-body-2 font-weight-medium'},
-                         'text': panel_title},
-                        {'component': 'VExpansionPanelText', 'content': [
-                            {'component': 'VTable', 'props': table_props, 'content': [
-                                {'component': 'thead', 'content': [{'component': 'tr', 'content': [
-                                    {'component': 'th', 'text': label} for label in ('文件', '集号', '上传状态')]}]},
-                                {'component': 'tbody', 'content': rows},
-                            ]},
-                        ]},
-                    ],
-                }],
-            })
-        content.append(section(f"{job['title']} · 第{job['season']}季", details,
-                               icon='mdi-movie-open-outline', badge=badge_group))
-    return content
+        (past if _history(job) else current).append(job)
+    known = {(j.get('media_id'), j['season']) for j in jobs}
+    for event in pending_subscriptions or []:
+        if (event.get('media_id'), event['season']) not in known:
+            current.append(dict(event, state='waiting_complete', message='等待本地整理完成'))
+    active = sum(x.get('status') == 'active' for x in subscriptions or [])
+    completed = sum(j['state'] == 'completed' for j in jobs)
+    content = [_el('div', cls='topline', children=[
+        _chip('运行中' if enabled else '未启用', 'success' if enabled else 'warning'),
+        _el('span', f'正在订阅：{active}项'), _el('span', f'累计转存 {completed} 季')])]
+    if error:
+        content.append(_alert(error, 'error', **{'class': 'mb-3'}))
+    tabs = []
+    for title, items, key in [('当前订阅', current, 'current'), ('订阅历史', past, 'past')]:
+        tabs.append(_el('label', children=[
+            _el('input', type='radio', name=f'{plugin_id}-view', value=key, checked=key == 'current',
+                cls=key+'-choice', **{'aria-label': title}),
+            _el('span', title), _el('span', str(len(items)), cls='count')]))
+    content.append(_el('div', cls='tabs', children=tabs, role='radiogroup', **{'aria-label': '订阅视图'}))
+    for items, key, empty in [(current, 'current', '暂无待处理订阅'), (past, 'past', '暂无订阅历史')]:
+        content.append(_el('div', cls=key, children=[
+            _el('div', cls='grid', children=[_card(j) for j in items]) if items else
+            _el('div', empty, cls='text-center text-medium-emphasis py-8')]))
+    return [_el('style', _REPORT_CSS), _el('div', cls='c115', children=content)]

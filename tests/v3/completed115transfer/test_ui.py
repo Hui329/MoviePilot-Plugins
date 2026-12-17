@@ -14,7 +14,8 @@ def nodes(tree):
 
 
 def visible_text(tree):
-    return '\n'.join(str(node.get('text') or node.get('props', {}).get('text') or '') for node in nodes(tree))
+    return '\n'.join(str(text) for node in nodes(tree) if node.get('component') != 'style'
+                     if (text := node.get('text') or node.get('props', {}).get('text')))
 
 
 class UploadReport(unittest.TestCase):
@@ -61,7 +62,7 @@ class UploadReport(unittest.TestCase):
 
     def test_active_file_is_distinct_from_completed_and_queued_files(self):
         report = self.report(state='transferring', manifest=self.manifest(1), current_source=self.files[1]['source'])
-        self.assertIn('上传中 · 已完成1/3个视频', visible_text(report))
+        self.assertIn('上传中\n已完成1/3个视频', visible_text(report))
         cells = [node['text'] for node in nodes(report) if node.get('component') == 'td']
         self.assertEqual(cells, ['Example.S01E01.mkv', '1', '已上传',
                                  'Example.S01E02.mkv', '2', '上传中',
@@ -71,7 +72,7 @@ class UploadReport(unittest.TestCase):
         report = self.report(state='verifying', manifest=self.manifest(1), current_source=self.files[1]['source'],
                              message='核验第2/3个视频')
         text = visible_text(report)
-        self.assertIn('上传中 · 已完成1/3个视频', text)
+        self.assertIn('上传中\n已完成1/3个视频', text)
         self.assertIn('确认上传结果', text)
         self.assertNotIn('核验', text)
 
@@ -80,7 +81,7 @@ class UploadReport(unittest.TestCase):
         manifest[0]['skipped_existing'] = True
         report = self.report(state='completed', manifest=manifest, message='3个视频已核验，本地文件保留')
         text = visible_text(report)
-        self.assertIn('上传完成 · 已完成3/3个视频', text)
+        self.assertIn('上传完成\n已完成3/3个视频', text)
         self.assertIn('115已存在', text)
         self.assertEqual(sum(node.get('text') == '已上传' for node in nodes(report)), 2)
         self.assertNotIn('核验', text)
@@ -88,13 +89,13 @@ class UploadReport(unittest.TestCase):
     def test_partial_failure_keeps_completed_count_and_failure_reason(self):
         report = self.report(state='failed', manifest=self.manifest(1), message='115连接失败')
         text = visible_text(report)
-        self.assertIn('上传失败，等待重试 · 已完成1/3个视频', text)
+        self.assertIn('上传失败，等待重试\n已完成1/3个视频', text)
         self.assertIn('115连接失败', text)
         self.assertEqual(sum(node.get('text') == '未完成' for node in nodes(report)), 2)
 
     def test_paused_history_is_disabled_not_retry_exhausted(self):
         text = visible_text(self.report(state='paused', origin='history', message='全库历史扫描任务已停用'))
-        self.assertIn('已停用 · 本地3个视频', text)
+        self.assertIn('已停用\n本地3个视频', text)
         self.assertNotIn('重试次数', text)
         paused = visible_text(self.report(state='paused', message='115连接失败'))
         self.assertIn('重试次数已用完', paused)
@@ -144,6 +145,29 @@ class UploadReport(unittest.TestCase):
         self.assertIn('等待本地整理完成', text)
         self.assertIn('Example · 第1季', text)
         self.assertNotIn('987654', text)
+
+    def test_view_separates_history_from_work_and_suppresses_duplicate_events(self):
+        stopped = dict(self.job, title='Stopped', state='cancelled', tracking_stopped=True)
+        archived = dict(self.job, title='Empty', state='archived')
+        finished = dict(self.job, title='Uploaded', state='completed', cms_notify={'state': 'sent'})
+        followup = dict(finished, title='Retry', cms_notify={'state': 'failed'})
+        tree = ui.page([stopped, archived, finished, followup, self.job], '', [stopped], enabled=True)
+        views = {n['props']['class']: visible_text(n) for n in nodes(tree)
+                 if n.get('props', {}).get('class') in ('current', 'past')}
+        for title in ('Stopped', 'Empty', 'Uploaded'):
+            self.assertNotIn(title, views['current'])
+            self.assertIn(title, views['past'])
+        for title in ('Retry ·', 'Example ·'):
+            self.assertIn(title, views['current'])
+            self.assertNotIn(title, views['past'])
+        self.assertEqual([n['props']['checked'] for n in nodes(tree) if n['component']=='input'], [True, False])
+
+    def test_coverage_uses_episode_set_not_file_count(self):
+        report = self.report(files=[dict(self.files[0], episodes=[1, 2])], required_episodes=[1, 2, 3, 4],
+                             state='waiting_complete', message='本地缺少目标集号：[3, 4]')
+        self.assertIn('已入库 2 / 4 集', visible_text(report))
+        self.assertIn('E3-E4', visible_text(report))
+        self.assertEqual(next(n for n in nodes(report) if n['component']=='VProgressLinear')['props']['model-value'], 50)
 
     def test_settings_remove_dry_run_but_keep_existing_completion_rules(self):
         job = dict(self.job, state='simulated')
