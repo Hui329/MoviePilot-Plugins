@@ -19,7 +19,7 @@ from .cleanup import build_plan, execute_plan, prune_empty
 from .logic import (
     BUSY_STATES, Cancelled, Deferred, check_coverage, collect_files, directory_key,
     file_signature, fingerprint, job_key, local_file, observe, plain,
-    season_snapshot, validate_preview, value, transfer_season, library_empty_for_season,
+    season_snapshot, validate_preview, value, transfer_season, library_empty_for_season, poster_url,
 )
 from .ui import DEFAULTS, form, page
 
@@ -30,7 +30,7 @@ class Completed115Transfer(_PluginBase):
     plugin_name = '完结剧集转存115'
     plugin_desc = '同步当前及新增电视剧订阅，按季判断完结后仅上传视频至115；删除订阅停止跟踪，支持按季清理及CMS联动。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.4.1'
+    plugin_version = '0.5.0'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100
@@ -66,6 +66,14 @@ class Completed115Transfer(_PluginBase):
         # even when an older MP configuration still supplies it.
         result.pop('dry_run', None)
         result.pop('include_sidecar', None)
+        operation = result.get('operation') or 'none'
+        if operation not in ('none', 'onlyonce', 'retry_failed', 'manual_push', 'manual_confirm', 'manual_stop'):
+            raise ValueError('无法识别所选的一次性操作，请重新选择')
+        if operation != 'none':
+            result[operation] = True
+        result['operation'] = 'none'
+        if not result.get('manual_confirm'):
+            result['manual_total'] = 0
         for key in ('enabled', 'watch_subscriptions',
                     'notify', 'onlyonce', 'retry_failed', 'manual_confirm', 'manual_push', 'manual_stop',
                     'auto_archive_empty', 'enable_fallback_metadata', 'cleanup_after_upload', 'notify_cms'):
@@ -121,9 +129,13 @@ class Completed115Transfer(_PluginBase):
                         job.update(state='pending', message='正在恢复任务，检查完结条件后自动上传',
                                    next_run=0, current_source='')
             actions = {key: normalized.get(key) for key in ('onlyonce', 'retry_failed', 'manual_confirm', 'manual_push', 'manual_stop')}
-            normalized.update(onlyonce=False, retry_failed=False, manual_confirm=False, manual_push=False, manual_stop=False)
-            if any(actions.values()) or any(key in (config or {}) for key in ('dry_run', 'include_sidecar')):
-                self.update_config(normalized)
+            selected_job, selected_total = normalized['manual_job'], normalized['manual_total']
+            normalized.update(manual_job='', manual_total=0, onlyonce=False, retry_failed=False, manual_confirm=False, manual_push=False, manual_stop=False)
+            if (selected_job or any(actions.values())
+                    or any(key in (config or {}) for key in ('dry_run', 'include_sidecar'))):
+                saved = self.update_config(normalized)
+                if any(actions.values()) and not saved:
+                    raise ValueError('一次性操作未能复位，本次不执行，请检查配置保存状态')
             if not normalized['enabled']:
                 return
             self._gateway.check_contracts()
@@ -134,28 +146,23 @@ class Completed115Transfer(_PluginBase):
                 self._gateway.source_directory(key, directories)
                 self._gateway.target_directory(normalized.get(f'target_{key}') or normalized['target_directory'], directories)
             self._enabled = True
-            if actions['onlyonce']:
+            if sum(actions.values()) > 1:
+                self._error = '每次保存只能执行一项操作，请重新选择'
+            elif any(actions.values()) and not normalized['watch_subscriptions'] and not actions['manual_stop']:
+                self._error = '任务处理已暂停，本次操作未执行，请开启订阅同步后重试'
+            elif actions['onlyonce']:
                 self._scan_requested = True
                 self._scan_revision += 1
-            if actions['retry_failed']:
+            elif actions['retry_failed']:
                 self._reset_failed()
-            manual_actions = [k for k in ('manual_confirm', 'manual_push', 'manual_stop') if actions[k]]
-            if len(manual_actions) > 1:
-                self._error = '每次只能选择一种手动操作（直接推送、确认完结或停止跟踪）'
-            elif actions['manual_stop']:
-                response = self._stop_job(normalized['manual_job'])
-                if not response['success']:
-                    self._error = response['message']
-            elif actions['manual_push']:
-                response = self._confirm(normalized['manual_job'], 0, push_current=True)
-                if not response['success']:
-                    self._error = response['message']
-            elif actions['manual_confirm']:
-                response = self._confirm(normalized['manual_job'], normalized['manual_total'])
+            elif actions['manual_stop'] or actions['manual_push'] or actions['manual_confirm']:
+                response = (self._stop_job(selected_job) if actions['manual_stop'] else
+                            self._confirm(selected_job, selected_total, push_current=actions['manual_push']))
                 if not response['success']:
                     self._error = response['message']
             self._persist()
-            self._schedule()
+            if not self._error and normalized['watch_subscriptions']:
+                self._schedule()
         except Exception as exc:
             self._enabled = False
             self._error = str(exc)
@@ -210,7 +217,7 @@ class Completed115Transfer(_PluginBase):
 
     def get_service(self) -> list[dict]:
         """Synchronize current subscriptions and advance their per-season jobs."""
-        if not self._enabled:
+        if not self._enabled or not self._config['watch_subscriptions']:
             return []
         from apscheduler.triggers.interval import IntervalTrigger
         return [{'id': f'{self.__class__.__name__}.Check', 'name': '完结剧集转存115：定时检查',
@@ -255,6 +262,8 @@ class Completed115Transfer(_PluginBase):
 
     def api_scan(self) -> dict:
         """Wake pending subscription candidates without scanning unrelated history."""
+        if not self._config['watch_subscriptions']:
+            return self._response(False, '订阅同步与任务处理已暂停')
         if not self._enabled:
             return self._response(False, self._error or '请先启用插件并选择目录')
         with self._state_lock:
@@ -266,6 +275,8 @@ class Completed115Transfer(_PluginBase):
 
     def _confirm(self, job_id: str, total: int, push_current: bool = False) -> dict:
         """Allow a human to waive admission delay (or coverage when pushing current local files)."""
+        if not self._config['watch_subscriptions']:
+            return self._response(False, '订阅同步与任务处理已暂停')
         with self._state_lock:
             job = self._jobs.get(job_id)
             if not job:
@@ -376,6 +387,8 @@ class Completed115Transfer(_PluginBase):
 
     def api_retry(self, payload: dict) -> dict:
         """Retry one failed job or all failed jobs without bypassing validation."""
+        if not self._config['watch_subscriptions']:
+            return self._response(False, '订阅同步与任务处理已暂停')
         if not self._enabled:
             return self._response(False, '插件未启用')
         count = self._reset_failed(str(payload.get('job_id') or '') or None)
@@ -394,7 +407,8 @@ class Completed115Transfer(_PluginBase):
         if sid is not None and (isinstance(sid, bool) or not str(sid).isdigit() or int(sid) <= 0):
             return None
         return {'subscribe_id': int(sid) if sid is not None else None, 'media_id': identity[1],
-                'season': season, 'title': value(info, 'name') or identity[1], 'date': value(info, 'date')}
+                'season': season, 'poster': poster_url(value(info, 'poster')),
+                'title': value(info, 'name') or identity[1], 'date': value(info, 'date')}
 
     @staticmethod
     def _same_subscription(left: dict, right: dict) -> bool:
@@ -416,6 +430,7 @@ class Completed115Transfer(_PluginBase):
             return
         if same:
             record = dict(old, **record)
+            record['poster'] = record.get('poster') or old.get('poster', '')
         else:
             record = dict(record, created_at=time.time(), cleanup_requested=self._config['cleanup_after_upload'])
         record['status'] = status
@@ -635,6 +650,47 @@ class Completed115Transfer(_PluginBase):
             self._persist(token)
             return copy.deepcopy(self._jobs[job_id])
 
+    def _sync_posters(self, token: int) -> None:
+        """Use local MP data only. Artwork never admits, wakes or reorders an upload."""
+        now = time.time()
+        with self._state_lock:
+            artwork = {}
+            for sub in self._subscriptions.values():
+                if sub.get('poster') and sub.get('status') in ('active', 'completed'):
+                    key = (sub['media_id'], sub['season'])
+                    if key not in artwork or sub['status'] == 'active':
+                        artwork[key] = sub['poster']
+            pending = []
+            for job in list(self._jobs.values()) + self._archives:
+                if job.get('origin') != 'subscribe' or not job.get('media_id') or not job.get('season'):
+                    continue
+                key = (job['media_id'], job['season'])
+                if not job.get('tracking_stopped') and artwork.get(key):
+                    job['poster'] = artwork[key]
+                elif not job.get('poster') and job.get('poster_retry_at', 0) <= now:
+                    pending.append((job, key))
+        lookup = getattr(self._gateway, 'history_poster', None)
+        if not lookup:
+            return
+        found = {}
+        for job, key in pending:
+            if not self._active(token):
+                raise Cancelled()
+            if key not in found:
+                if len(found) >= 20:
+                    break
+                try:
+                    found[key] = poster_url(lookup(*key))
+                except Exception as exc:
+                    logger.debug(f'订阅海报暂不可用：{type(exc).__name__}')
+                    found[key] = ''
+            with self._state_lock:
+                if not job.get('poster') and self._active(token):
+                    if found[key]:
+                        job['poster'] = found[key]
+                    else:
+                        job['poster_retry_at'] = now + 86400
+
     def run_cycle(self) -> None:
         """Synchronize subscriptions before doing any scoped queries or effects."""
         if not self._enabled or not self._run_lock.acquire(blocking=False):
@@ -659,6 +715,7 @@ class Completed115Transfer(_PluginBase):
                     self._enqueue(subscription['media_id'], subscription['season'], source_key,
                                   subscription['title'], 'subscribe', token,
                                   bool(subscription.get('cleanup_requested', False)))
+            self._sync_posters(token)
             with self._state_lock:
                 for event_id, event in pending_events.items():
                     if self._events.get(event_id) == event:
@@ -746,7 +803,8 @@ class Completed115Transfer(_PluginBase):
                 self._update_job(key, token, empty_since=None)
             if job.get('manual_push'):
                 if not files:
-                    raise Deferred('waiting_complete', '所选本地库中没有可用的已整理视频')
+                    self._update_job(key, token, manual=False, manual_push=False, manual_total=0)
+                    raise Deferred('waiting_complete', '当前无可推送视频，本次补推已取消，后续按正常完结条件检查')
                 required_episodes = sorted({e for item in files for e in item['episodes']})
                 snapshot = None
             else:
@@ -994,5 +1052,5 @@ class Completed115Transfer(_PluginBase):
         with self._state_lock:
             return page(copy.deepcopy(list(self._jobs.values()) + self._archives), self._error,
                         copy.deepcopy(list(self._events.values())),
-                        plugin_id=self.__class__.__name__, enabled=self._enabled,
+                        plugin_id=self.__class__.__name__, enabled=self._enabled, watching=self._config['watch_subscriptions'],
                         subscriptions=copy.deepcopy(list(self._subscriptions.values())))

@@ -80,6 +80,24 @@ def numbers(raw: Any, prefix: str) -> set[int]:
     return result
 
 
+def poster_url(raw: Any) -> str:
+    """Keep only public poster addresses. No local paths, credentials or signed queries."""
+    from urllib.parse import urlsplit
+    if not isinstance(raw, str) or len(raw) > 1024:
+        return ''
+    if re.fullmatch(r'/[a-zA-Z0-9_-]+\.(?:jpg|png|webp)', raw):
+        return 'https://image.tmdb.org/t/p/w500' + raw
+    try:
+        url = urlsplit(raw)
+        if (url.scheme == 'https' and url.hostname and url.netloc == url.hostname
+                and not url.query and not url.fragment and re.fullmatch(r'[a-z0-9.-]+', url.hostname)
+                and re.fullmatch(r'/[a-zA-Z0-9_./%-]+', url.path) and '..' not in url.path):
+            return url.geturl()
+    except ValueError:
+        pass
+    return ''
+
+
 def transfer_season(data: Any) -> int | None:
     """Only unambiguous positive single-season events may bypass the timer."""
     meta = value(data, 'meta') or {}

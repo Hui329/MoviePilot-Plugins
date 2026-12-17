@@ -50,6 +50,25 @@ class UploadReport(unittest.TestCase):
         self.assertNotIn('internal-task-id', text)
         self.assertIn('Example.S01E01.mkv', text)
 
+    def test_poster_uses_native_cache_and_fallback_without_exposing_secrets(self):
+        report = self.report(poster='https://image.tmdb.org/t/p/w500/poster.jpg')
+        img = next(n for n in nodes(report) if n['component'] == 'VImg')
+        self.assertEqual(img['props']['src'], 'api/v1/system/cache/image?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw500%2Fposter.jpg')
+        for bad in ('file:///a.png', 'javascript:alert(1)', 'https://example.org/a?token=secret', 'https://u:p@example.org/a'):
+            report = self.report(poster=bad)
+            self.assertFalse(any(n['component'] == 'VImg' for n in nodes(report)))
+            self.assertIn('Example', visible_text(report))
+            self.assertNotIn(bad, str(report))
+
+    def test_single_operation_and_guarded_directory_overrides(self):
+        dirs = [{'name': 'TV', 'library_path': '/library', 'library_storage': 'local'}]
+        tree, defaults = ui.form(dirs, [self.job], '')
+        fields = {n['props']['model']: n for n in nodes(tree) if n.get('props', {}).get('model')}
+        self.assertTrue(set(fields).isdisjoint({'onlyonce', 'manual_push', 'manual_stop', 'manual_confirm', 'retry_failed'}))
+        self.assertEqual(defaults['operation'], 'none')
+        self.assertEqual(len(fields['operation']['props']['items']), 6)
+        self.assertTrue(any('source_directories' in n.get('props', {}).get('show', '') for n in nodes(tree)))
+
     def test_all_states_are_read_only_without_internal_steps(self):
         for state in ('pending', 'checking', 'waiting_metadata', 'waiting_complete', 'waiting_stability',
                       'simulated', 'transferring', 'verifying', 'completed', 'failed', 'paused'):

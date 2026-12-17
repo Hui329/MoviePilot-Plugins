@@ -403,6 +403,90 @@ class SubscriptionSync(unittest.TestCase):
         self.assertEqual(self.plugin._archives[0]['tracking_message'], '用户手动停止跟踪')
 
 
+    def test_active_poster_is_bound_to_season_and_survives_stop_and_reload(self):
+        poster = 'https://image.tmdb.org/t/p/w500/season2.jpg'
+        self.gateway.current_subscriptions = [self.subscription(), self.subscription(18, season=2, poster=poster)]
+        self.gateway.history_poster = Mock(return_value='')
+        self.plugin.run_cycle()
+        first, second = sorted(self.plugin._jobs.values(), key=lambda j: j['season'])
+        self.assertFalse(first.get('poster'))
+        self.assertEqual(second['poster'], poster)
+        self.assertTrue(self.plugin._stop_job(second['id'])['success'])
+        self.plugin.init_plugin(self.config)
+        self.plugin.run_cycle()
+        self.assertEqual(self.plugin._jobs[second['id']]['poster'], poster)
+        self.gateway.history_poster.assert_called_once_with('123', 1)
+
+    def test_legacy_backfill_does_not_wake_stopped_job_or_overwrite_dates(self):
+        job = self.enroll()
+        self.delete()
+        stamp = job['updated_at']
+        self.gateway.history_poster = Mock(return_value='/old.jpg')
+        self.plugin.run_cycle()
+        self.assertEqual(job['poster'], 'https://image.tmdb.org/t/p/w500/old.jpg')
+        self.assertEqual(job['updated_at'], stamp)
+        self.assertTrue(job['tracking_stopped'])
+        self.assertEqual(job['state'], 'cancelled')
+        self.assertFalse(self.gateway.copied)
+
+    def test_missing_image_service_is_nonfatal_and_throttled(self):
+        self.gateway.history_poster = Mock(side_effect=RuntimeError('offline'))
+        job = self.enroll()
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_stability')
+        self.assertEqual(self.gateway.history_poster.call_count, 1)
+        self.assertFalse(self.plugin._error)
+
+    def test_one_shot_action_resets_all_inputs_and_preserves_preferences(self):
+        job = self.enroll()
+        self.plugin.init_plugin(dict(self.config, operation='manual_confirm', manual_job=job['id'], manual_total='3'))
+        self.assertTrue(self.plugin._jobs[job['id']]['manual'])
+        self.assertEqual(self.plugin._jobs[job['id']]['manual_total'], 3)
+        saved = self.plugin.saved_config
+        self.assertEqual((saved['operation'], saved['manual_job'], saved['manual_total']), ('none', '', 0))
+        self.assertFalse(saved['manual_confirm'])
+        self.assertEqual(saved['target_directory'], self.config['target_directory'])
+
+    def test_reject_conflicting_actions_and_failure_to_reset(self):
+        key = self.enroll()['id']
+        self.plugin.init_plugin(dict(self.config, operation='manual_stop', manual_push=True, manual_job=key))
+        self.assertIn('只能执行一项', self.plugin._error)
+        self.assertFalse(self.plugin._jobs[key].get('tracking_stopped'))
+        with patch.object(self.plugin, 'update_config', return_value=False):
+            self.plugin.init_plugin(dict(self.config, operation='manual_stop', manual_job=key))
+        self.assertIn('未能复位', self.plugin._error)
+        self.assertFalse(self.plugin._jobs[key].get('tracking_stopped'))
+
+    def test_stale_previous_selection_is_cleared_on_upgrade(self):
+        self.plugin.init_plugin(dict(self.config, manual_job='inactive'))
+        self.assertFalse(self.plugin.saved_config['manual_job'])
+        self.assertTrue(self.plugin._enabled)
+
+    def test_paused_processing_refuses_manual_dispatch(self):
+        key = self.enroll()['id']
+        self.plugin.init_plugin(dict(self.config, operation='manual_push', manual_job=key, watch_subscriptions=False))
+        self.assertIn('暂停', self.plugin._error)
+        self.assertFalse(self.plugin.get_service())
+        self.assertFalse(self.plugin.api_scan()['success'])
+        self.assertFalse(self.plugin.api_retry({})['success'])
+        self.assertFalse(self.plugin._jobs[key]['manual'])
+
+    def test_empty_push_does_not_arm_next_episode(self):
+        rows = self.gateway.rows
+        self.gateway.rows = []
+        key = self.enroll()['id']
+        self.plugin.init_plugin(dict(self.config, operation='manual_push', manual_job=key))
+        self.plugin.run_cycle()
+        job = self.plugin._jobs[key]
+        self.assertFalse(job['manual_push'])
+        self.assertFalse(job['manual'])
+        self.gateway.rows = rows[:1]
+        job['next_run'] = 0
+        self.plugin.run_cycle()
+        self.assertEqual(job['state'], 'waiting_complete')
+        self.assertFalse(self.gateway.copied)
+
+
 class SubscriptionQueryContract(unittest.TestCase):
     def context(self, **attributes):
         sdk = types.ModuleType('app.sdk.queries')
@@ -420,6 +504,18 @@ class SubscriptionQueryContract(unittest.TestCase):
         for page, call in enumerate(query.call_args_list, 1):
             self.assertEqual(call.kwargs['filters'], {'media_types': ['电视剧']})
             self.assertEqual(call.kwargs['page'], {'page': page, 'count': 200, 'sort': {'field': 'id', 'direction': 'asc'}})
+
+    def test_poster_query_is_scoped_to_tv_identity_and_exact_season(self):
+        query = Mock(return_value=types.SimpleNamespace(items=[
+            {'media_id': '123', 'season': 1, 'poster': '/wrong.jpg'},
+            {'media_id': '456', 'season': 2, 'poster': '/wrong.jpg'},
+            {'media_id': '123', 'season': 2, 'poster': '/match.jpg'}]))
+        with self.context(list_subscription_history=query):
+            import sys
+            sys.modules['app.schemas.types'].MediaSource = types.SimpleNamespace(TMDB='themoviedb')
+            self.assertTrue(Gateway.history_poster('123', 2).endswith('/match.jpg'))
+        self.assertEqual(query.call_args.kwargs['filters'], {'media_source': 'themoviedb',
+                         'media_id': '123', 'season': 2, 'media_types': ['电视剧']})
 
     def test_completion_recovery_queries_exact_id_without_listing_history(self):
         query = Mock(return_value={'id': 17, 'season': 1})

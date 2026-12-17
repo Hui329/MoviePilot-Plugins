@@ -91,6 +91,22 @@ class MoviePilotGateway:
         item = get_subscription_history(subscribe_id)
         return plain(item) if item is not None else None
 
+    @classmethod
+    def history_poster(cls, media_id: str, season: int) -> str:
+        """Backfill older records using a bounded query for this exact TV season."""
+        from app.schemas.types import MediaSource, MediaType
+        from app.sdk.queries import list_subscription_history
+        from .logic import poster_url
+        batch = list_subscription_history(
+            filters={'media_source': MediaSource.TMDB, 'media_id': media_id,
+                     'media_types': [MediaType.TV], 'season': season},
+            page={'page': 1, 'count': 5, 'sort': {'field': 'id', 'direction': 'desc'}})
+        for item in batch.items:
+            if cls.identity(item) == ('themoviedb', media_id) and value(item, 'season') == season:
+                if poster := poster_url(value(item, 'poster')):
+                    return poster
+        return ''
+
     @staticmethod
     def season(media_id: str, season: int) -> tuple[list, list]:
         """Reuse the host's TMDB provider, credentials and proxy settings."""
