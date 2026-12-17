@@ -162,6 +162,12 @@ class UploadReport(unittest.TestCase):
             self.assertNotIn(title, views['past'])
         self.assertEqual([n['props']['checked'] for n in nodes(tree) if n['component']=='input'], [True, False])
 
+    def test_single_missing_episode_and_empty_known_season(self):
+        report = self.report(files=[], state='waiting_complete', required_episodes=[1], message='本地缺少目标集号：[1]')
+        self.assertIn('已入库 0 / 1 集', visible_text(report))
+        self.assertIn('E1', visible_text(report))
+        self.assertNotIn('[1]', visible_text(report))
+
     def test_coverage_uses_episode_set_not_file_count(self):
         report = self.report(files=[dict(self.files[0], episodes=[1, 2])], required_episodes=[1, 2, 3, 4],
                              state='waiting_complete', message='本地缺少目标集号：[3, 4]')
@@ -214,7 +220,7 @@ class UploadReport(unittest.TestCase):
         select = next(n for n in nodes(tree) if n.get('props', {}).get('model') == 'manual_job')
         self.assertEqual(len(select['props']['items']), 1)
         report = ui.page([stopped], '', enabled=True, subscriptions=[{'status': 'active'}, {'status': 'completed'}])
-        self.assertIn('正在订阅：1项', visible_text(report))
+        self.assertIn('MP 在订 1 项', visible_text(report))
         self.assertIn('已停止跟踪', visible_text(report))
 
 

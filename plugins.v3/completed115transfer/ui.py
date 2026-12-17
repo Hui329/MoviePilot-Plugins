@@ -51,6 +51,8 @@ def _format_message(message: str) -> str:
     """Compact long bracketed episode lists in persisted status messages for readability."""
     if not message:
         return ''
+    if message.startswith(('本地缺少目标集号：', '本地存在TMDB目标外集号：')):
+        message = re.sub(r'\[(\d{1,4})\]', r'E\1', message)
 
     def replace_list(match: re.Match) -> str:
         nums = [int(x) for x in re.findall(r'\d+', match.group(1))]
@@ -340,6 +342,7 @@ _REPORT_CSS = """
 .c115 .tabs label:has(:checked) {border-color:rgb(var(--v-theme-primary))}
 .c115 .tabs label:has(:focus-visible),.c115 summary:focus-visible {outline:2px solid currentColor;outline-offset:1px}
 .c115 .tabs label:hover,.c115 summary:hover {background:rgba(var(--v-theme-on-surface),.045)}
+.c115 .v-chip .v-chip__content {color:rgb(var(--v-theme-on-surface));font-weight:500}
 .c115 .count {border-radius:6px;background:rgba(var(--v-theme-on-surface),.08);padding:0 7px;font-size:.8rem}
 .c115 .past,.c115:has(.past-choice:checked) .current {display:none}
 .c115:has(.past-choice:checked) .past {display:block}
@@ -411,7 +414,7 @@ def _card(job: dict) -> dict:
     if uploading and items and job.get('origin') != 'history':
         summary = f'已完成{done}/{len(items)}个视频'
         progress = done / len(items)
-    elif items:
+    elif items or (state == 'waiting_complete' and job.get('required_episodes')):
         summary = f'本地{len(items)}个视频'
         required = set(job.get('required_episodes') or [])
         if required:
@@ -489,7 +492,7 @@ def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None 
     completed = sum(j['state'] == 'completed' for j in jobs)
     content = [_el('div', cls='topline', children=[
         _chip('运行中' if enabled else '未启用', 'success' if enabled else 'warning'),
-        _el('span', f'正在订阅：{active}项'), _el('span', f'累计转存 {completed} 季')])]
+        _el('span', f'MP 在订 {active} 项'), _el('span', f'累计转存 {completed} 季')])]
     if error:
         content.append(_alert(error, 'error', **{'class': 'mb-3'}))
     tabs = []
