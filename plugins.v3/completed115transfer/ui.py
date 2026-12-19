@@ -6,7 +6,7 @@ from datetime import datetime
 
 from urllib.parse import quote
 
-from .logic import STATE_LABELS, directory_key, poster_url
+from .logic import STATE_LABELS, card_actions, card_revision, continuous_total, directory_key, poster_url
 
 DEFAULTS = {
     'enabled': False, 'watch_subscriptions': True, 'auto_archive_empty': True,
@@ -223,7 +223,7 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
                 'value': j['id']} for j in sorted(jobs, key=lambda j: j.get('updated_at', 0), reverse=True)
                if j.get('origin') == 'subscribe' and not j.get('tracking_stopped')
                and j['state'] not in ('checking', 'transferring', 'verifying', 'cancelled')]
-    controls.append(group('05', '一次性操作', '每次保存只执行一项，操作完成后自动复位。',
+    controls.append(group('05', '一次性操作', '单季操作可直接点订阅卡片右上角的 ⋯。这里可批量重试或自定义总集数。',
         select('operation', '保存时执行', [{'title': title, 'value': key} for key, title in actions],
                disabled='{{ !enabled }}'),
         tip('同步在订记录，重新检查自动归档的空季，保留完结等待条件。', "operation === 'onlyonce'"),
@@ -312,7 +312,29 @@ _REPORT_CSS = """
 .c115 .more::after {content:"⌄";display:inline-block;margin-left:6px}
 .c115 details[open] .more::after {transform:rotate(180deg)}
 .c115 .body {border-top:1px solid rgba(var(--v-theme-on-surface),.12);padding:12px 16px;font-size:.86rem;overflow-wrap:anywhere}
-.c115 .season {container-type:inline-size}
+.c115 .season {container-type:inline-size;position:relative}
+.c115 .season:has(.quick-trigger) .title {padding-inline-end:32px}
+.c115 .quick-trigger,.c115 .quick-close {position:absolute;inset:3px 3px auto auto;width:44px;height:44px;
+ background:none;color:inherit;font-size:1.45rem;line-height:1;border-radius:50%;cursor:pointer}
+.c115 .quick-trigger:hover,.c115 .quick-close:hover {background:rgba(var(--v-theme-on-surface),.09)}
+.c115 button:focus-visible {outline:2px solid currentColor;outline-offset:-3px}
+.c115 .tools {display:flex;gap:6px;margin-inline-start:auto;flex-wrap:wrap}
+.c115 .tools button {min-height:40px;letter-spacing:normal}
+.c115 .quick-panel {box-sizing:border-box;position:fixed;inset:0;margin:auto;padding:16px;width:min(386px,calc(100vw - 32px));
+ height:fit-content;max-height:86dvh;overflow:auto;overscroll-behavior:contain;border-radius:18px;
+ border:1px solid rgba(var(--v-theme-on-surface),.14);background:rgb(var(--v-theme-surface));
+ color:rgb(var(--v-theme-on-surface));box-shadow:0 14px 54px rgba(0,0,0,.25);overflow-wrap:anywhere}
+.c115 .quick-panel::backdrop {background:rgba(0,0,0,.45)}
+.c115 .quick-name {font-size:1.05rem;font-weight:600;padding-right:32px}
+.c115 .quick-meta {margin:10px 0 14px;font-size:.84rem;line-height:1.8;opacity:.84}
+.c115 .quick-panel .v-btn {box-sizing:border-box;min-height:44px;font-size:.9rem;letter-spacing:normal}
+.c115 .quick-panel details {margin-top:6px;border-top:1px solid rgba(var(--v-theme-on-surface),.11)}
+.c115 .quick-panel summary {display:flex;justify-content:space-between;align-items:center;font-weight:500;
+ padding:10px 6px;min-height:46px;font-size:.94rem;border-radius:6px}
+.c115 .quick-panel summary::after {content:"＋";opacity:.75}
+.c115 .quick-panel details[open]>summary::after {content:"−"}
+.c115 .quick-options {display:flex;flex-direction:column;gap:9px;padding:0 5px 8px;font-size:.84rem}
+@container (max-width:500px) {.c115 .tools {margin-inline-start:0;width:100%}.c115 .tools button {flex:1}}
 .c115 .body table {table-layout:fixed;width:100%}
 .c115 .body tr>:nth-child(2) {width:18%}
 .c115 .body tr>:last-child {width:31%}
@@ -360,7 +382,79 @@ def _poster(job: dict) -> dict:
     return _el('div', cls='art', children=layers, **{'aria-hidden': 'true'})
 
 
-def _card(job: dict) -> dict:
+def _action(plugin_id, label, action, params=None, color='primary', **props):
+    button = _el('VBtn', label, color=color, variant='tonal', size='small', type='button', **props)
+    button['events'] = {'click': {'api': f'plugin/{plugin_id}/quick', 'method': 'post',
+                                  'params': dict(params or {}, action=action)}}
+    return button
+
+
+def _quick_menu(job, title, plugin_id, cfg, directories):
+    actions = card_actions(job, cfg)
+    if not actions:
+        return []
+    params = {'job_id': job['id'], 'revision': card_revision(job, cfg)}
+    panel = 'c115-' + params['revision'][:20]
+
+    def submit(label, action, color='primary', **extra):
+        payload = dict(params, **extra)
+        if action != 'check':
+            payload['confirm'] = True
+        return _action(plugin_id, label, action, payload, color, block=True)
+
+    def option(label, hint, *buttons, danger=False):
+        return _el('details', name=panel, children=[
+            _el('summary', label, cls='text-error' if danger else ''),
+            _el('div', cls='quick-options', children=[_el('div', hint), *buttons])])
+
+    target = cfg.get('target_' + job['source_key']) or cfg.get('target_directory')
+    cleanup = '保留本地文件'
+    if job.get('cleanup_requested'):
+        cleanup = '核验后清理源文件、硬链接和做种任务' if cfg.get('cleanup_after_upload') else '本地清理已暂停'
+    info = [_el('div', '115 目标　' + (directories.get(target) or '请检查目录设置')),
+            _el('div', f"本地 {len(job.get('files') or [])} 个视频 · {cleanup}",
+                cls='text-warning' if job.get('cleanup_requested') else '')]
+    if len(cfg['source_directories']) > 1:
+        info.insert(0, _el('div', '本地库　' + (directories.get(job['source_key']) or '未找到')))
+    children = [_el('div', title, cls='quick-name'),
+                _el('button', '×', type='button', cls='quick-close', popovertarget=panel,
+                    popovertargetaction='hide', **{'aria-label': '关闭操作菜单'}),
+                _el('div', cls='quick-meta', children=info)]
+    if 'check' in actions:
+        if job.get('manual'):
+            info.append(_el('div', '本季已手动推送或确认完结，检查通过会上传。', cls='text-warning'))
+        children.append(submit('立即检查本季', 'check'))
+    if 'retry' in actions:
+        children.append(option('重试本季', '仅重试本季失败或暂停的步骤。上传已完成时只处理后续步骤。',
+                               submit('确认重试', 'retry')))
+    if 'automatic' in actions:
+        children.append(option('恢复自动判断', '取消手动推送或总集数修正，重新按自动规则检查。',
+                               submit('恢复并检查', 'automatic')))
+    if 'push' in actions:
+        children.append(option('直接推送当前视频', '跳过完结和齐全检查，重新读取并上传本季现有视频。缺集也会按转存完成处理。',
+                               submit('确认推送当前视频', 'push')))
+    if 'confirm' in actions:
+        buttons = [submit('按自动识别的集数确认', 'confirm')]
+        hint = '跳过完结等待，集数齐全后自动上传。'
+        if 'correct' in actions:
+            total = continuous_total(job)
+            expected = len(job.get('required_episodes') or [])
+            if expected and expected != total:
+                hint += f' 当前识别为 {expected} 集，本地连续 {total} 集。仅在总集数有误且已播完时修正。'
+            else:
+                hint += f' 本地连续 {total} 集，请核实已播完。'
+            buttons.append(submit(f'修正为 {total} 集并确认完结', 'correct', total=total))
+        children.append(option('修正集数并确认完结', hint + ' 自定义集数可在设置中填写。', *buttons))
+    if 'stop' in actions:
+        children.append(option('停止跟踪本季', '本季所有本地库的任务移入订阅历史。保留文件和 MP 订阅，其他季不受影响。',
+                               submit('确认停止跟踪本季', 'stop', 'error'), danger=True))
+    return [_el('button', '⋯', cls='quick-trigger', type='button', popovertarget=panel,
+                **{'aria-label': title + ' 的更多操作', 'aria-haspopup': 'dialog'}),
+            _el('div', cls='quick-panel', id=panel, popover='auto', role='dialog', children=children,
+                **{'aria-label': title + ' 的操作'})]
+
+
+def _card(job: dict, plugin_id: str, cfg: dict | None, directories: dict) -> dict:
     state = job['state']
     stopped = job.get('tracking_stopped') or state == 'cancelled'
     uploading = state in UPLOAD_STATES or (stopped and bool(job.get('manifest')))
@@ -437,14 +531,17 @@ def _card(job: dict) -> dict:
             _el('tbody', children=rows)]))
     elif not body:
         body.append(_el('div', '暂无视频明细'))
-    return _el('details', cls='season', children=[
+    details = _el('details', children=[
         _el('summary', children=[_poster(job), _el('div', children=header)]), _el('div', cls='body', children=body)])
+    menu = _quick_menu(job, title, plugin_id, cfg, directories) if cfg else []
+    return _el('div', cls='season', children=[details, *menu])
 
 
 def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None = None,
          plugin_id: str = 'Completed115Transfer', enabled: bool = False,
-         subscriptions: list[dict] | None = None, watching: bool = True) -> list[dict]:
-    """Render the current queue and independently browsable, read-only season history."""
+         subscriptions: list[dict] | None = None, watching: bool = True, *,
+         cfg: dict | None = None, directories: dict | None = None, feedback: tuple[str, bool] | None = None) -> list[dict]:
+    """Render the current queue and history with state-specific actions."""
     current, past = [], []
     for job in sorted(jobs, key=lambda j: j.get('updated_at', 0), reverse=True):
         (past if _history(job) else current).append(job)
@@ -457,6 +554,15 @@ def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None 
     content = [_el('div', cls='topline', children=[
         _chip(('运行中' if watching else '已暂停') if enabled else '未启用', 'success' if enabled and watching else 'warning'),
         _el('span', f'MP 在订 {active} 项'), _el('span', f'累计转存 {completed} 季')])]
+    if not enabled:
+        cfg = None
+    if cfg:
+        tools = [_action(plugin_id, '刷新状态', 'refresh', color='default')]
+        if watching:
+            tools.append(_action(plugin_id, '立即同步并检查', 'sync'))
+        content[0]['content'].append(_el('div', cls='tools', children=tools))
+    if feedback:
+        content.append(_alert(feedback[0], 'success' if feedback[1] else 'warning', **{'class': 'mb-3'}))
     if error:
         content.append(_alert(error, 'error', **{'class': 'mb-3'}))
     tabs = []
@@ -468,6 +574,6 @@ def page(jobs: list[dict], error: str, pending_subscriptions: list[dict] | None 
     content.append(_el('div', cls='tabs', children=tabs, role='radiogroup', **{'aria-label': '订阅视图'}))
     for items, key, empty in [(current, 'current', '暂无待处理订阅'), (past, 'past', '暂无订阅历史')]:
         content.append(_el('div', cls=key, children=[
-            _el('div', cls='grid', children=[_card(j) for j in items]) if items else
+            _el('div', cls='grid', children=[_card(j, plugin_id, cfg, directories or {}) for j in items]) if items else
             _el('div', empty, cls='text-center text-medium-emphasis py-8')]))
     return [_el('style', _REPORT_CSS), _el('div', cls='c115', children=content)]

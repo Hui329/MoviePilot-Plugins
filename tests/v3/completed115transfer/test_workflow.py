@@ -429,7 +429,11 @@ class Workflow(unittest.TestCase):
         self.assertNotIn('dry_run', defaults)
         self.assertNotIn('dry_run', self.plugin.api_records()['data'])
         self.assertTrue(self.plugin.get_page())
-        self.assertFalse(buttons(self.plugin.get_page()))
+        calls = buttons(self.plugin.get_page())
+        self.assertTrue(calls)
+        for _, click in calls:
+            self.assertEqual(click['method'], 'post')
+            self.assertEqual(click['api'], 'plugin/Completed115Transfer/quick')
         for api in self.plugin.get_api():
             self.assertEqual(api['auth'], 'bear')
             self.assertIn('response_model', api)
@@ -452,11 +456,12 @@ class Workflow(unittest.TestCase):
             self.assertIsInstance(response['message'], str)
             self.assertIsInstance(response['data'], dict)
 
-    def test_failed_page_is_read_only_and_direct_retry_api_remains_available(self):
+    def test_failed_page_has_retry_and_direct_retry_api_remains_available(self):
         self.gateway.query_error = True
         job = self.manual()
         self.assertEqual(job['state'], 'failed')
-        self.assertFalse(buttons(self.plugin.get_page()))
+        self.assertEqual({c['params']['action'] for _, c in buttons(self.plugin.get_page())},
+                         {'refresh', 'sync', 'retry', 'stop'})
         self.gateway.query_error = False
         endpoint = {api['path']: api['endpoint'] for api in self.plugin.get_api()}['/retry']
         response = endpoint({'job_id': job['id']})
@@ -464,14 +469,16 @@ class Workflow(unittest.TestCase):
         self.assertEqual(response['data']['reset'], 1)
         self.plugin.run_cycle()
         self.assertEqual(job['state'], 'completed')
-        self.assertFalse(buttons(self.plugin.get_page()))
+        self.assertEqual({c['params']['action'] for _, c in buttons(self.plugin.get_page())},
+                         {'refresh', 'sync'})
         self.plugin.stop_service()
         self.assertFalse(buttons(self.plugin.get_page()))
 
-    def test_waiting_page_is_read_only_and_direct_confirm_api_remains_available(self):
+    def test_waiting_page_has_confirm_and_direct_confirm_api_remains_available(self):
         key = self.discover()
         self.assertEqual(self.plugin._jobs[key]['state'], 'waiting_stability')
-        self.assertFalse(buttons(self.plugin.get_page()))
+        self.assertEqual({c['params']['action'] for _, c in buttons(self.plugin.get_page())},
+                         {'refresh', 'sync', 'check', 'push', 'stop', 'confirm', 'correct'})
         endpoint = {api['path']: api['endpoint'] for api in self.plugin.get_api()}['/confirm']
         self.assertTrue(endpoint({'job_id': key, 'confirm': True, 'total_episodes': 0})['success'])
         self.plugin.run_cycle()

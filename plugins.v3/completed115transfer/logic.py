@@ -51,6 +51,53 @@ def fingerprint(data: Any) -> str:
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def continuous_total(job: dict) -> int:
+    """Only suggest a correction for a complete sequence of distinct local episodes."""
+    episodes = {e for item in job.get('files') or [] for e in item.get('episodes') or []}
+    if not episodes or not all(type(e) is int and 1 <= e <= 1000 for e in episodes):
+        return 0
+    return len(episodes) if len(episodes) == max(episodes) else 0
+
+
+def card_revision(job: dict, cfg: dict) -> str:
+    """Invalidate open menus on a new enrollment, status, directory or cleanup change."""
+    source = job['source_key']
+    return fingerprint([job['id'], job.get('created_at'), job.get('updated_at'), job['state'],
+                        job.get('tracking_stopped'), job.get('cleanup_requested'), cfg.get('watch_subscriptions'),
+                        job.get('manual'), job.get('manual_total'), job.get('manual_push'),
+                        cfg.get('target_' + source) or cfg.get('target_directory'),
+                        cfg.get('cleanup_after_upload'), cfg.get('notify_cms')])
+
+
+def card_actions(job: dict, cfg: dict) -> set[str]:
+    """Use identical eligibility rules for rendering and dispatch."""
+    if (job.get('origin') != 'subscribe' or not job.get('id') or job.get('tracking_stopped')
+            or job.get('source_key') not in cfg.get('source_directories', [])
+            or job['state'] in BUSY_STATES or job['state'] == 'cancelled'
+            or (job.get('cleanup') or {}).get('state') == 'running'):
+        return set()
+    if not cfg.get('watch_subscriptions'):
+        return {'stop'} if job['state'] not in ('completed', 'archived') else set()
+    if job['state'] == 'archived':
+        return {'check'}
+    if job['state'] == 'completed':
+        if any((job.get(key) or {}).get('state') in ('paused', 'failed') for key in ('cleanup', 'cms_notify')):
+            return {'retry', 'stop'}
+        return set()
+    if job['state'] in ('failed', 'paused'):
+        return {'retry', 'stop'}
+    if job['state'] == 'pending' and job.get('manual'):
+        return set()
+    actions = {'check', 'stop'}
+    if job.get('files'):
+        actions.update(('push', 'confirm'))
+        if continuous_total(job):
+            actions.add('correct')
+    if job.get('manual'):
+        actions.add('automatic')
+    return actions
+
+
 def directory_key(directory: dict) -> str:
     """Bind a selection to a named storage root, not to its list position."""
     return fingerprint([directory.get('name'), directory.get('library_storage') or 'local', directory.get('library_path')])[:20]

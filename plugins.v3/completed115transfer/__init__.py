@@ -17,7 +17,7 @@ from app.sdk.plugin import _PluginBase
 from .host import MoviePilotGateway
 from .cleanup import build_plan, execute_plan, prune_empty
 from .logic import (
-    BUSY_STATES, Cancelled, Deferred, check_coverage, collect_files, directory_key,
+    BUSY_STATES, Cancelled, Deferred, card_actions, card_revision, continuous_total, check_coverage, collect_files, directory_key,
     file_signature, fingerprint, job_key, local_file, observe, plain,
     season_snapshot, validate_preview, value, transfer_season, library_empty_for_season, poster_url,
 )
@@ -30,7 +30,7 @@ class Completed115Transfer(_PluginBase):
     plugin_name = '完结剧集转存115'
     plugin_desc = '同步当前及新增电视剧订阅，按季判断完结后仅上传视频至115；删除订阅停止跟踪，支持按季清理及CMS联动。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.5.0'
+    plugin_version = '0.6.0'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100
@@ -53,6 +53,7 @@ class Completed115Transfer(_PluginBase):
         self._scan_revision = 0
         self._error = ''
         self._gateway = MoviePilotGateway()
+        self._page_feedback = None
 
     @staticmethod
     def _normalize_config(config: dict | None) -> dict:
@@ -98,6 +99,7 @@ class Completed115Transfer(_PluginBase):
     def init_plugin(self, config: dict | None = None) -> None:
         """Reload safely, recover unfinished tasks, and enqueue one host-managed tick."""
         self.stop_service()
+        self._page_feedback = None
         self._error = ''
         try:
             normalized = self._normalize_config(config)
@@ -240,6 +242,7 @@ class Completed115Transfer(_PluginBase):
                  'response_model': Response[dict]}
                 for path_, endpoint, method, summary in (
                     ('/records', self.api_records, 'GET', '查看任务和文件清单'),
+                    ('/quick', self.api_quick, 'POST', '订阅卡片快捷操作'),
                     ('/scan', self.api_scan, 'POST', '同步电视剧订阅并检查完结'),
                     ('/confirm', self.api_confirm, 'POST', '手动确认一季完结或直接推送当前本地视频'),
                     ('/stop', self.api_stop, 'POST', '手动停止跟踪任务'),
@@ -259,6 +262,61 @@ class Completed115Transfer(_PluginBase):
                     'pending_subscriptions': copy.deepcopy(list(self._events.values())),
                     'subscriptions': copy.deepcopy(list(self._subscriptions.values())),
                     'enabled': self._enabled, 'error': self._error})
+
+    def api_quick(self, payload: dict) -> dict:
+        """Native PageRender sends static POST params and refetches the report on success."""
+        response = self._dispatch_quick(payload)
+        with self._state_lock:
+            self._page_feedback = (None if payload.get('action') == 'refresh' else
+                                   (time.time(), response['message'], response['success']))
+        return response
+
+    def _dispatch_quick(self, payload: dict) -> dict:
+        if not self._enabled:
+            return self._response(False, '插件未启用')
+        action = payload.get('action')
+        if action == 'refresh':
+            return self._response(True, '已刷新')
+        if action == 'sync':
+            response = self.api_scan()
+        else:
+            if not self._run_lock.acquire(blocking=False):
+                return self._response(False, '正在检查或转存，请稍后刷新再试')
+            try:
+                with self._state_lock:
+                    key = payload.get('job_id')
+                    job = self._jobs.get(key) if isinstance(key, str) else None
+                    if (not self._enabled or not job or not isinstance(action, str)
+                            or action not in card_actions(job, self._config) or not self._has_tracking(job)
+                            or payload.get('revision') != card_revision(job, self._config)):
+                        return self._response(False, '任务或配置已变化，请刷新后重试')
+                    if action != 'check' and payload.get('confirm') is not True:
+                        return self._response(False, '请确认本次操作')
+                    if action == 'stop':
+                        response = self._stop_job(key)
+                    elif action == 'retry':
+                        response = self.api_retry({'job_id': key})
+                    elif action in ('push', 'confirm', 'correct'):
+                        total = continuous_total(job) if action == 'correct' else 0
+                        if action == 'correct' and (not total or payload.get('total') != total):
+                            return self._response(False, '本地集数已变化，请刷新后重试')
+                        response = self.api_confirm({'job_id': key, 'confirm': True,
+                                                     'push_current': action == 'push', 'total_episodes': total})
+                    else:
+                        changes = {}
+                        if action == 'automatic':
+                            changes.update(manual=False, manual_total=0, manual_push=False, observation={})
+                        if job['state'] == 'archived':
+                            changes.update(empty_since=None)
+                        self._update_job(key, self._generation, state='pending', next_run=0,
+                                         message='等待重新检查本季', **changes)
+                        self._schedule()
+                        response = self._response(True, '已安排本季检查' if action == 'check' else '已恢复自动判断')
+                    if response['success']:
+                        response['message'] = f"{job['title']} · 第{job['season']}季　{response['message']}"
+            finally:
+                self._run_lock.release()
+        return response
 
     def api_scan(self) -> dict:
         """Wake pending subscription candidates without scanning unrelated history."""
@@ -340,6 +398,12 @@ class Completed115Transfer(_PluginBase):
                 return self._response(False, '该任务已停止跟踪')
             if job['state'] in BUSY_STATES:
                 return self._response(False, '任务正在处理，请结束后再操作')
+            siblings = [other for other in self._jobs.values()
+                        if other.get('origin') == 'subscribe' and not other.get('tracking_stopped')
+                        and other['media_id'] == job['media_id'] and other['season'] == job['season']]
+            if any(other['state'] in BUSY_STATES or (other.get('cleanup') or {}).get('state') == 'running'
+                   for other in siblings):
+                return self._response(False, '本季仍有任务正在处理，请稍后再试')
             self._subscription_revision += 1
             for record in self._subscriptions.values():
                 if record.get('media_id') == job['media_id'] and record.get('season') == job['season']:
@@ -347,10 +411,11 @@ class Completed115Transfer(_PluginBase):
             for key, event in list(self._events.items()):
                 if event.get('media_id') == job['media_id'] and event.get('season') == job['season']:
                     self._events.pop(key, None)
-            job.update(tracking_stopped=True, tracking_message='用户手动停止跟踪',
-                       current_source='', next_run=0, updated_at=time.time())
-            if job['state'] != 'completed':
-                job.update(state='cancelled', message='用户手动停止跟踪')
+            for other in siblings:
+                other.update(tracking_stopped=True, tracking_message='用户手动停止跟踪',
+                             current_source='', next_run=0, updated_at=time.time())
+                if other['state'] != 'completed':
+                    other.update(state='cancelled', message='用户手动停止跟踪')
             self._persist()
         return self._response(True, '已停止跟踪该任务', {'job_id': job_id})
 
@@ -744,7 +809,9 @@ class Completed115Transfer(_PluginBase):
                         continue
                     job = self._update_job(key, token, state='pending', empty_since=None,
                                            message='重新检查本季本地视频', next_run=0)
-                if job.get('next_run', 0) > time.time():
+                force_check = scan_requested and job['state'] in (
+                    'waiting_metadata', 'waiting_stability', 'waiting_complete')
+                if not force_check and job.get('next_run', 0) > time.time():
                     continue
                 if job['media_id'] not in history_cache:
                     history_cache[job['media_id']] = self._gateway.histories(job['media_id'])
@@ -1049,8 +1116,17 @@ class Completed115Transfer(_PluginBase):
 
     def get_page(self) -> list[dict]:
         """Render a detached status and manifest report with state-scoped actions."""
+        try:
+            directories = {directory_key(d): d.get('library_path') for d in self._gateway.directories()}
+        except Exception:
+            directories = {}
         with self._state_lock:
-            return page(copy.deepcopy(list(self._jobs.values()) + self._archives), self._error,
-                        copy.deepcopy(list(self._events.values())),
-                        plugin_id=self.__class__.__name__, enabled=self._enabled, watching=self._config['watch_subscriptions'],
-                        subscriptions=copy.deepcopy(list(self._subscriptions.values())))
+            feedback = self._page_feedback
+            cfg = copy.deepcopy(self._config)
+            jobs = copy.deepcopy(list(self._jobs.values()) + self._archives)
+            events = copy.deepcopy(list(self._events.values()))
+            subs = copy.deepcopy(list(self._subscriptions.values()))
+            enabled, error = self._enabled, self._error
+        return page(jobs, error, events, plugin_id=self.__class__.__name__, enabled=enabled,
+                    watching=cfg['watch_subscriptions'], subscriptions=subs, cfg=cfg, directories=directories,
+                    feedback=feedback[1:] if feedback and time.time() - feedback[0] < 90 else None)
