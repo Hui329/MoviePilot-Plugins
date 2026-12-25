@@ -259,6 +259,140 @@ class SeasonCleanup(unittest.TestCase):
         self.assertTrue(self.shared.exists() and self.other_video.exists())
         self.assertTrue(all(i['state'] == 'deleted' for i in plan['files']))
 
+    def test_pack_disappears_between_directory_and_file_checks(self):
+        plan = self.plan()
+        self.run_plan(plan)
+        real_guard = cleanup.guard
+
+        def racing_guard(raw, boundary, *, missing=False):
+            if missing and Path(raw).parent == self.pack and self.pack.exists():
+                self.pack.rmdir()
+            return real_guard(raw, boundary, missing=missing)
+
+        with patch.object(cleanup, 'guard', side_effect=racing_guard):
+            cleanup.validate_plan(plan)
+        self.assertFalse(self.pack.exists())
+        self.assertTrue(self.download.is_dir())
+
+    def test_season_and_pack_disappear_successively_during_validation(self):
+        plan = self.plan()
+        self.run_plan(plan)
+        real_guard = cleanup.guard
+        pending = {self.season, self.pack}
+
+        def racing_guard(raw, boundary, *, missing=False):
+            parent = Path(raw).parent
+            if missing and parent in pending:
+                parent.rmdir()
+                pending.remove(parent)
+            return real_guard(raw, boundary, missing=missing)
+
+        with patch.object(cleanup, 'guard', side_effect=racing_guard):
+            cleanup.validate_plan(plan)
+        self.assertFalse(pending)
+        self.assertTrue(self.other_video.exists() and self.shared.exists())
+
+    def test_pack_disappears_during_prune_without_manual_retry(self):
+        plugin, key = self.start_plugin()
+        real_guard = cleanup.guard
+        raced = []
+
+        def racing_guard(raw, boundary, *, missing=False):
+            if Path(raw) == self.pack and not raced:
+                plan = (plugin._jobs[key].get('cleanup') or {}).get('plan') or {}
+                if plan.get('files_complete'):
+                    self.pack.rmdir()
+                    raced.append(raw)
+            return real_guard(raw, boundary, missing=missing)
+
+        with patch.object(cleanup, 'guard', side_effect=racing_guard):
+            plugin.run_cycle()
+        self.assertEqual(raced, [str(self.pack)])
+        result = plugin._jobs[key]['cleanup']
+        self.assertEqual(result['state'], 'completed', result['message'])
+        self.assertEqual(self.gateway.detached, [('QB', self.tid)])
+        self.assertTrue(self.other_video.exists() and self.shared.exists())
+        self.assertTrue(self.download.is_dir() and self.library.is_dir())
+
+    def test_prune_rejects_missing_root_even_if_every_file_is_gone(self):
+        plan = self.plan()
+        self.run_plan(plan)
+        self.pack.rmdir()
+        self.download.rmdir()
+        with self.assertRaises((FileNotFoundError, ValueError)):
+            cleanup.prune_empty(plan, lambda: True)
+
+    def test_prune_rejects_replaced_empty_pack(self):
+        plan = self.plan()
+        self.run_plan(plan)
+        self.pack.rename(self.download / 'original')
+        self.pack.mkdir()
+        with self.assertRaises(ValueError):
+            cleanup.prune_empty(plan, lambda: True)
+        self.assertTrue(self.pack.is_dir())
+
+    def test_prune_stops_if_deleted_file_reappears_on_resume(self):
+        plan = self.plan()
+        self.run_plan(plan)
+        restored = self.pairs[0][0]
+        restored.write_bytes(b'restored')
+        with self.assertRaisesRegex(ValueError, '重新出现'):
+            cleanup.prune_empty(plan, lambda: True)
+        self.assertEqual(restored.read_bytes(), b'restored')
+
+    def test_prune_keeps_new_files_and_shared_directories(self):
+        plan = self.plan()
+        self.run_plan(plan)
+        late = self.pack / 'new.mkv'
+        late.write_bytes(b'other')
+        cleanup.prune_empty(plan, lambda: True)
+        self.assertEqual(late.read_bytes(), b'other')
+        self.assertTrue(self.shared.exists() and self.other_video.exists())
+
+    def test_prune_handles_concurrent_rmdir_of_season_and_parent(self):
+        self.other_video.unlink()
+        self.other.rmdir()
+        plan = self.plan()
+        self.run_plan(plan)
+        real_rmdir = Path.rmdir
+
+        def racing_rmdir(path):
+            if path == self.season:
+                real_rmdir(path)
+                real_rmdir(path.parent)
+            real_rmdir(path)
+
+        with patch.object(Path, 'rmdir', racing_rmdir):
+            cleanup.prune_empty(plan, lambda: True)
+        self.assertFalse(self.season.parent.exists() or self.pack.exists())
+        self.assertTrue(self.library.is_dir() and self.download.is_dir())
+
+    def test_prune_does_not_hide_permission_error(self):
+        plan = self.plan()
+        self.run_plan(plan)
+        with patch.object(Path, 'rmdir', side_effect=PermissionError('denied')):
+            with self.assertRaises(PermissionError):
+                cleanup.prune_empty(plan, lambda: True)
+
+    def test_unjournaled_pack_loss_stops_cleanup(self):
+        plan = self.plan()
+        plan['torrents'][0]['state'] = 'removed'
+        self.pack.rename(self.download / 'moved')
+        with self.assertRaises(FileNotFoundError):
+            cleanup.validate_plan(plan)
+        self.assertTrue(all(i['state'] == 'pending' for i in plan['files']))
+        self.assertTrue(all(dst.exists() for _, dst in self.pairs))
+
+    def test_resume_last_sidecar_unlinked_before_checkpoint_and_pack_gone(self):
+        plan = self.plan()
+        self.run_plan(plan)
+        plan.pop('files_complete')
+        next(i for i in plan['files'] if i['path'] == str(self.sidecars[-1]))['state'] = 'deleting'
+        self.pack.rmdir()
+        self.run_plan(plan)
+        self.assertTrue(plan['files_complete'])
+        self.assertEqual(self.gateway.detached, [('QB', self.tid)])
+
     def test_link_monitor_cannot_mask_unrelated_missing_episode(self):
         plan = self.plan()
         def simulate_monitor():

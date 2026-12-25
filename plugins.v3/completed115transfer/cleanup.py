@@ -1,6 +1,7 @@
 """Exact, journaled season cleanup; no recursive deletes or title searches."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -205,12 +206,14 @@ def guard(raw: str, boundary: str, *, missing: bool = False) -> Path:
             or path == root or not path.is_relative_to(root)):
         raise ValueError(f'清理路径不在已确认目录内：{raw}')
     for part in [*reversed(path.parents), path]:
-        if part.is_symlink() or getattr(part, 'is_junction', lambda: False)():
-            raise ValueError(f'清理路径包含符号链接或目录跳转，已保留：{part}')
-        if not part.exists():
+        try:
+            st = part.lstat()
+        except FileNotFoundError as exc:
             if missing and part == path:
                 continue
-            raise ValueError(f'清理路径已不存在：{part}')
+            raise FileNotFoundError(f'清理路径已不存在：{part}') from exc
+        if stat.S_ISLNK(st.st_mode) or getattr(part, 'is_junction', lambda: False)():
+            raise ValueError(f'清理路径包含符号链接或目录跳转，已保留：{part}')
     if path.resolve() != path or root.resolve() != root:
         raise ValueError(f'清理路径身份不明确：{raw}')
     return path
@@ -413,30 +416,56 @@ def _reconcile_links(plan: dict) -> None:
             item['state'] = 'deleted'
 
 
+def _directory_present(plan: dict, raw: str, roots: set[str]) -> bool:
+    """Only accept a vanished non-root whose entire subtree is accounted for."""
+    p = Path(raw)
+    try:
+        st = p.lstat()
+    except FileNotFoundError:
+        if raw in roots or not all(t['state'] == 'removed' for t in plan['torrents']):
+            raise
+        members = [i for i in plan['files'] if p in Path(i['path']).parents]
+        if not members or any(i['state'] != 'deleted' or os.path.lexists(i['path']) for i in members):
+            raise
+        return False
+    if not stat.S_ISDIR(st.st_mode) or getattr(p, 'is_junction', lambda: False)():
+        raise ValueError(f'清理目录已变成链接或非目录：{raw}')
+    if {'dev': st.st_dev, 'ino': st.st_ino} != plan['directories'][raw]:
+        raise ValueError(f'清理目录已被替换：{raw}')
+    return True
+
+
 def validate_plan(plan: dict) -> None:
-    """Fail closed on replaced files, new members, unknown links or moved directories."""
+    """Retry only the read-only checks if a monitor removes a path mid-pass."""
     if plan.get('version') != 1 or not plan.get('files') or not plan.get('torrents'):
         raise ValueError('清理清单不完整，已停止')
+    try:
+        _validate_snapshot(plan)
+    except FileNotFoundError:
+        if not all(t['state'] == 'removed' for t in plan['torrents']):
+            raise
+        _validate_snapshot(plan)
+
+
+def _validate_snapshot(plan: dict) -> None:
+    """Fail closed on replaced files, new members, unknown links or moved directories."""
     _reconcile_links(plan)
     roots = {str(Path(item['root'])) for item in plan['files']}
-    missing_dirs = set()
-    for raw, expected in plan['directories'].items():
-        p = Path(raw)
-        if p.is_symlink() or getattr(p, 'is_junction', lambda: False)():
-            raise ValueError(f'清理目录已变成链接：{raw}')
-        if raw not in roots and not os.path.lexists(p):
-            members = [item for item in plan['files'] if p in Path(item['path']).parents]
-            if members and all(i['state'] == 'deleted' and not os.path.lexists(i['path']) for i in members):
-                missing_dirs.add(raw)
-                continue
-        st = p.stat()
-        if {'dev': st.st_dev, 'ino': st.st_ino} != expected:
-            raise ValueError(f'清理目录已被替换：{raw}')
+    missing_dirs = {raw for raw in plan['directories'] if not _directory_present(plan, raw, roots)}
     live, inodes = set(), {}
     for item in plan['files']:
-        if str(Path(item['path']).parent) in missing_dirs and item['state'] == 'deleted':
+        parent = str(Path(item['path']).parent)
+        if parent in missing_dirs and item['state'] == 'deleted':
             continue
-        p = guard(item['path'], item['root'], missing=True)
+        try:
+            p = guard(item['path'], item['root'], missing=True)
+        except FileNotFoundError:
+            # More than one folder can disappear in a single pass. Check each subtree.
+            _reconcile_links(plan)
+            if parent not in plan['directories'] or _directory_present(plan, parent, roots):
+                raise
+            missing_dirs.add(parent)
+            continue
         if not p.exists():
             if item['state'] not in ('deleting', 'deleted'):
                 # A concurrent hardlink monitor (e.g. RemoveLink) may unlink the paired
@@ -482,14 +511,12 @@ def validate_plan(plan: dict) -> None:
             continue
         try:
             current = tree_files(Path(tree['path']), tree['root'])
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
             if not all(task['state'] == 'removed' for task in plan['torrents']):
                 raise
             _reconcile_links(plan)
-            if not os.path.lexists(tree['path']):
-                members = [i for i in plan['files'] if Path(tree['path']) in Path(i['path']).parents]
-                if members and all(i['state'] == 'deleted' and not os.path.lexists(i['path']) for i in members):
-                    continue
+            if not _directory_present(plan, tree['path'], roots):
+                continue
             current = tree_files(Path(tree['path']), tree['root'])
             live = {i['path'] for i in plan['files'] if i['state'] != 'deleted' and os.path.lexists(i['path'])}
         expected = set(tree['members']) & live
@@ -499,6 +526,9 @@ def validate_plan(plan: dict) -> None:
             expected = set(tree['members']) & live
         if current != expected:
             raise ValueError(f'本季目录内容发生变化，已停止：{tree["path"]}')
+    if missing_dirs:
+        for root in roots:
+            _directory_present(plan, root, roots)
 
 
 def execute_plan(plan: dict, gateway, verify_remote, checkpoint, active) -> None:
@@ -550,21 +580,27 @@ def execute_plan(plan: dict, gateway, verify_remote, checkpoint, active) -> None
         validate_plan(plan)
         if item['state'] == 'deleted':
             continue
-        p = guard(item['path'], item['root'], missing=True)
-        if p.exists():
-            item['state'] = 'deleting'
+        try:
+            p = guard(item['path'], item['root'])
+        except FileNotFoundError:
+            # A pending path still needs proof of a paired unlink before recording success.
+            validate_plan(plan)
+            if item['state'] != 'deleted':
+                raise
             checkpoint()
-            if not active():
-                raise Cancelled()
-            try:
-                if os.path.lexists(p):
-                    guard(item['path'], item['root'], missing=True)
-                    if file_signature(p) != item['signature']:
-                        raise ValueError(f'删除前文件已变化：{p}')
-                    p.unlink()
-            except FileNotFoundError:
-                if os.path.lexists(p):
-                    raise
+            continue
+        item['state'] = 'deleting'
+        checkpoint()
+        if not active():
+            raise Cancelled()
+        try:
+            guard(item['path'], item['root'])
+            if file_signature(p) != item['signature']:
+                raise ValueError(f'删除前文件已变化：{p}')
+            p.unlink()
+        except FileNotFoundError:
+            if os.path.lexists(p):
+                raise
         item['state'] = 'deleted'
         checkpoint()
     validate_plan(plan)
@@ -574,18 +610,30 @@ def execute_plan(plan: dict, gateway, verify_remote, checkpoint, active) -> None
 
 def prune_empty(plan: dict, active) -> None:
     """Remove only empty confirmed directories, keeping configured roots intact."""
+    if (not plan.get('files_complete') or not all(i['state'] == 'deleted' for i in plan['files'])
+            or not all(t['state'] == 'removed' for t in plan['torrents'])):
+        raise ValueError('文件清理尚未确认完成，已保留目录')
     roots = {str(Path(x['root'])) for x in plan['files']}
+    for root in roots:
+        _directory_present(plan, root, roots)
+    for item in plan['files']:
+        if os.path.lexists(item['path']):
+            raise ValueError(f'清单文件重新出现，已保留：{item["path"]}')
     for raw in sorted(plan['directories'], key=lambda p: len(Path(p).parts), reverse=True):
         if not active():
             raise Cancelled()
-        p = Path(raw)
-        if raw in roots or not p.exists():
+        if raw in roots:
             continue
-        guard(raw, root_for(raw, list(roots)))
-        st = p.stat()
-        if {'dev': st.st_dev, 'ino': st.st_ino} != plan['directories'][raw]:
-            raise ValueError('空目录身份发生变化，已保留')
         try:
-            p.rmdir()
-        except OSError:
-            pass  # Shared series directories, new CMS STRM and other seasons stay.
+            p = guard(raw, root_for(raw, list(roots)))
+            if _directory_present(plan, raw, roots):
+                p.rmdir()
+        except FileNotFoundError:
+            if _directory_present(plan, raw, roots):
+                raise
+        except OSError as exc:
+            # Shared series directories, new CMS STRM and other seasons stay.
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+    for root in roots:
+        _directory_present(plan, root, roots)
