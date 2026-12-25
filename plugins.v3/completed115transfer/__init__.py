@@ -30,7 +30,7 @@ class Completed115Transfer(_PluginBase):
     plugin_name = '完结剧集转存115'
     plugin_desc = '同步当前及新增电视剧订阅，按季判断完结后仅上传视频至115；删除订阅停止跟踪，支持按季清理及CMS联动。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.7.0'
+    plugin_version = '0.7.1'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100
@@ -1028,18 +1028,22 @@ class Completed115Transfer(_PluginBase):
             manifest = job.get('manifest') or []
             if not manifest or not all(x.get('verified') for x in manifest):
                 raise ValueError('本季视频尚未全部确认，禁止清理')
+            if cleanup.get('manual'):
+                hashes = self._gateway.verify_history_batch(manifest, active)
+                if (not hashes or set(hashes) != {v['source'] for v in manifest}
+                        or (history_hashes and history_hashes != hashes)
+                        or (cleanup.get('hashes') and cleanup['hashes'] != hashes)):
+                    raise ValueError('115 文件在核验期间发生变化，已停止补清理')
+                history_hashes.update(hashes)
+                cleanup['hashes'] = hashes
+                return
             for item in manifest:
                 if not active():
                     raise Cancelled()
-                if cleanup.get('manual'):
-                    checksum = self._gateway.verify_history_video(item)
-                    if history_hashes.setdefault(item['source'], checksum) != checksum:
-                        raise ValueError('115 文件在核验期间发生变化，已停止补清理')
-                else:
-                    current = self._gateway.remote_item(item['target'])
-                    if (not self._gateway.matches(current, item['target'], item['size'])
-                            or (item.get('remote_file_id') and str(value(current, 'fileid')) != str(item['remote_file_id']))):
-                        raise ValueError('115视频缺失、文件标识或大小不一致，未继续清理本地文件')
+                current = self._gateway.remote_item(item['target'])
+                if (not self._gateway.matches(current, item['target'], item['size'])
+                        or (item.get('remote_file_id') and str(value(current, 'fileid')) != str(item['remote_file_id']))):
+                    raise ValueError('115视频缺失、文件标识或大小不一致，未继续清理本地文件')
 
         try:
             cleanup.update(state='running', message='上传完成，正在检查本季文件和做种任务')
@@ -1053,19 +1057,25 @@ class Completed115Transfer(_PluginBase):
             roots = {str(Path(source['library_path']))} | {
                 str(Path(d['download_path'])) for d in directories
                 if (d.get('storage') or 'local') == 'local' and d.get('download_path')}
-            verify_remote()
             if not cleanup.get('plan'):
+                verify_remote()
+                if cleanup.get('manual'):
+                    cleanup['message'] = '115 核验通过，正在校验本地内容及下载任务引用'
+                    checkpoint()
                 histories = self._gateway.histories(job['media_id'])
                 cleanup['plan'] = build_plan(job, histories, directories, self._gateway, active,
                                              history_hashes=history_hashes)
                 checkpoint()
             plan = cleanup['plan']
-            if any(item['root'] not in roots for item in plan['files']):
+            # Old journals may include the trailing slash stored by MP.
+            if any(str(Path(item['root'])) not in roots for item in plan['files']):
                 raise ValueError('本地目录配置已变化，未继续清理')
             cleanup['message'] = '上传完成，正在移除本季做种任务并清理本地文件'
             checkpoint()
             if not plan.get('files_complete'):
                 execute_plan(plan, self._gateway, verify_remote, checkpoint, active)
+            else:
+                verify_remote()
             prune_empty(plan, active)
             cleanup.update(state='completed', message='本季本地媒体、下载源、刮削文件及关联做种任务已清理',
                            completed_at=time.time(), next_run=0)

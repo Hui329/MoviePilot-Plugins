@@ -178,6 +178,9 @@ class FakeGateway:
             raise RuntimeError('115 authentication/query failure')
         return copy.deepcopy(self.remote.get(path))
 
+    def verify_history_batch(self, manifest, active):
+        return {v['source']: self.verify_history_video(v) for v in manifest}
+
     def torrent_snapshot(self, name, torrent_hash):
         return copy.deepcopy(self.torrents.get((name, torrent_hash), {'exists': False, 'binding': 'qb-config'}))
 

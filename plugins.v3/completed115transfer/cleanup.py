@@ -74,7 +74,7 @@ def build_plan(job: dict, histories: list[dict], directories: list[dict], gatewa
     manifest = job.get('manifest') or []
     if not manifest or not all(x.get('verified') for x in manifest):
         raise ValueError('本季视频尚未全部确认上传，不能清理')
-    library = gateway.source_directory(job['source_key'], directories)['library_path']
+    library = str(Path(gateway.source_directory(job['source_key'], directories)['library_path']))
     downloads = list({str(Path(d['download_path'])) for d in directories
                       if (d.get('storage') or 'local') == 'local' and d.get('download_path')})
     rows = {h['id']: h for h in histories if h.get('id') is not None}
@@ -135,6 +135,11 @@ def build_plan(job: dict, histories: list[dict], directories: list[dict], gatewa
                 if p.name.startswith(dest.stem + '.') and p.suffix.lower() in SIDECARS:
                     add(p, library, 'sidecar')
 
+    # A season pack may reference files also present in single-episode tasks.
+    # Admit only exact sources already bound to this uploader, downloader and season.
+    approved = {}
+    for group in groups.values():
+        approved.setdefault(group['name'], set()).update(group['sources'])
     torrents = []
     for group in groups.values():
         snapshot = gateway.torrent_snapshot(group['name'], group['hash'])
@@ -142,7 +147,7 @@ def build_plan(job: dict, histories: list[dict], directories: list[dict], gatewa
             raise ValueError('关联下载任务不存在，首次清理无法确认其完整文件范围')
         files = snapshot['files']
         videos = {f['path'] for f in files if Path(f['path']).suffix.lower() in VIDEO_EXTENSIONS}
-        if videos != group['sources']:
+        if not group['sources'] <= videos <= approved[group['name']]:
             raise ValueError('下载任务包含未上传的视频或其他季，已保留整个任务及本地文件')
         for entry in files:
             p = Path(entry['path'])
@@ -225,7 +230,7 @@ def validate_plan(plan: dict) -> None:
     if plan.get('version') != 1 or not plan.get('files') or not plan.get('torrents'):
         raise ValueError('清理清单不完整，已停止')
     _reconcile_links(plan)
-    roots = {item['root'] for item in plan['files']}
+    roots = {str(Path(item['root'])) for item in plan['files']}
     missing_dirs = set()
     for raw, expected in plan['directories'].items():
         p = Path(raw)
@@ -338,7 +343,7 @@ def execute_plan(plan: dict, gateway, verify_remote, checkpoint, active) -> None
 
 def prune_empty(plan: dict, active) -> None:
     """Remove only empty confirmed directories, keeping configured roots intact."""
-    roots = {x['root'] for x in plan['files']}
+    roots = {str(Path(x['root'])) for x in plan['files']}
     for raw in sorted(plan['directories'], key=lambda p: len(Path(p).parts), reverse=True):
         if not active():
             raise Cancelled()

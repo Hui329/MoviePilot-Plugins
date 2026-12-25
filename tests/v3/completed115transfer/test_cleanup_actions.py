@@ -120,6 +120,29 @@ class CleanupActions(unittest.TestCase):
         self.assertIn('本地缺失或不可用', str(self.p.get_page()))
         self.assertFalse(self.gateway.detached)
 
+    def test_batch_matches_exact_live_ids_and_reduces_directory_queries(self):
+        manifest = [{'remote_file_id': str(n), 'size': n, 'source': str(n)} for n in (101, 102)]
+        info = {'file_id': '101', 'file_category': '1', 'size_byte': 101, 'sha1': 'a'*40,
+                'file_name': 'E1.mkv', 'paths': [{'file_id': '0'}, {'file_name': 'Sorted', 'file_id': '45'}]}
+        folder = {'type': 'dir', 'path': '/Sorted/', 'fileid': '45'}
+        entries = [{'fid': '101', 'fc': '1', 'fn': 'E1.mkv', 'fs': '101', 'sha1': 'a'*40},
+                   {'fid': '102', 'fc': '1', 'fn': 'E2.mkv', 'fs': 102, 'sha1': 'b'*40}]
+        with patch.object(Gateway, '_history_info', return_value=info) as lookup, patch.object(
+                Gateway, 'remote_item', return_value=folder), patch.object(
+                Gateway, '_history_entries', return_value=entries) as listing:
+            self.assertEqual(Gateway.verify_history_batch(manifest, lambda: True), {'101': 'a'*40, '102': 'b'*40})
+            self.assertEqual(lookup.call_count, 1)
+            self.assertEqual(listing.call_count, 1)
+            for bad in ([], entries[1:], entries[:1], entries*2, [entries[0], dict(entries[1], fs=99)],
+                        [dict(entries[0], sha1='f'*40)], [entries[0], dict(entries[1], pid='55')]):
+                listing.return_value = bad
+                with self.assertRaises(ValueError):
+                    Gateway.verify_history_batch(manifest, lambda: True)
+            folder['fileid'] = '999'
+            listing.return_value = entries
+            with self.assertRaises(ValueError):
+                Gateway.verify_history_batch(manifest, lambda: True)
+
     def test_moved_cloud_item_requires_matching_live_id_and_size(self):
         video = {'remote_file_id': '123', 'size': 10}
         info = {'file_id': '123', 'file_category': '1', 'size_byte': 10, 'sha1': 'c'*40,

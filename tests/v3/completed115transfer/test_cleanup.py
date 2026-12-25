@@ -107,6 +107,49 @@ class SeasonCleanup(unittest.TestCase):
         self.assert_local_intact()
         self.assertFalse(self.gateway.detached)
 
+    def test_pack_and_single_torrent_share_only_verified_sources(self):
+        single = 'b' * 40
+        self.rows[1]['download_hash'] = single
+        task = copy.deepcopy(self.gateway.torrents[('QB', self.tid)])
+        task['files'] = [item for item in task['files'] if item['path'] == self.rows[1]['src']]
+        self.gateway.torrents[('QB', single)] = task
+        plan = self.plan()
+        self.assertEqual(len(plan['torrents']), 2)
+        self.assertEqual(len(plan['files']), 7)
+        self.run_plan(plan)
+        self.assertEqual(set(self.gateway.detached), {('QB', single), ('QB', self.tid)})
+        self.assertTrue(self.other_video.exists())
+
+    def test_pack_cannot_claim_a_different_downloader_or_omit_own_source(self):
+        single = 'b' * 40
+        self.rows[1].update(download_hash=single, downloader='TR')
+        with self.assertRaisesRegex(ValueError, '其他季'):
+            self.plan()
+        self.rows[1]['downloader'] = 'QB'
+        self.gateway.torrents[('QB', self.tid)]['files'] = [
+            {'path': self.rows[1]['src'], 'size': self.pairs[1][0].stat().st_size}]
+        with self.assertRaisesRegex(ValueError, '其他季'):
+            self.plan()
+        self.assert_local_intact()
+        self.assertFalse(self.gateway.detached)
+
+    def test_normalized_roots_keep_trailing_slash_journals_resumable(self):
+        self.local['library_path'] += '/'
+        self.local['download_path'] += '/'
+        self.config['source_directories'] = [logic.directory_key(self.local)]
+        plugin, key = self.start_plugin()
+        self.gateway.detach_effective = False
+        plugin.run_cycle()
+        plan = plugin._jobs[key]['cleanup']['plan']
+        self.assertEqual(plan['torrents'][0]['state'], 'removing')
+        for item in plan['files']:
+            item['root'] += '/'
+        self.gateway.detach_effective = True
+        plugin.api_retry({'job_id': key})
+        plugin.run_cycle()
+        self.assertEqual(plugin._jobs[key]['cleanup']['state'], 'completed')
+        self.assertTrue(self.library.is_dir() and self.download.is_dir())
+
     def test_extra_season_in_torrent_blocks_all_effects(self):
         self.gateway.torrents[('QB', self.tid)]['files'].append({'path': str(self.other_video), 'size': 12})
         with self.assertRaisesRegex(ValueError, '其他季'):

@@ -248,13 +248,16 @@ class MoviePilotGateway:
     def _history_info(file_id: str) -> dict:
         """Use the same authenticated, rate-limited MP 115 client for a read-only ID lookup."""
         from app.modules.filemanager.storages.u115 import U115Pan
-        response = U115Pan()._request_api('POST', '/open/folder/get_info',
-                                           data={'file_id': file_id}, no_error_log=True)
+        pan = U115Pan()
+        response = pan._request_api('POST', '/open/folder/get_info',
+                                    data={'file_id': file_id}, no_error_log=True)
+        if response is None and getattr(pan, '_risk_cooldown_active', lambda: False)():
+            raise RuntimeError('115 接口处于访问冷却期，请等待冷却结束后再重试')
         return (response.get('data') or {}) if isinstance(response, dict) else {}
 
     @classmethod
-    def verify_history_video(cls, video: dict) -> str:
-        """CMS can move/rename a file. Prove live membership by resolving its new path back to its ID."""
+    def _history_location(cls, video: dict) -> tuple[PurePosixPath, str, str]:
+        """Resolve immutable upload identity after CMS moves. No title searches."""
         file_id = str(video.get('remote_file_id') or '')
         if not re.fullmatch(r'[1-9][0-9]{0,24}', file_id):
             raise ValueError('上传清单缺少有效的 115 文件 ID，无法补清理')
@@ -268,12 +271,91 @@ class MoviePilotGateway:
         parts = [p.get('file_name') for p in parents[1:]] + [data.get('file_name')]
         if any(not isinstance(p, str) or p in ('', '.', '..') or '/' in p or chr(92) in p for p in parts):
             raise ValueError('115 最新路径不明确，已停止补清理')
-        path = PurePosixPath('/', *parts)
+        return PurePosixPath('/', *parts), str(parents[-1].get('file_id')), checksum
+
+    @classmethod
+    def verify_history_video(cls, video: dict) -> str:
+        """Strict live path check for single-file or root-level targets."""
+        path, _, checksum = cls._history_location(video)
+        file_id = str(video['remote_file_id'])
         current = cls.remote_item(str(path))
         if (path.suffix.lower() not in VIDEO_EXTENSIONS or not cls.matches(current, str(path), video['size'])
                 or str(current.get('fileid')) != file_id):
             raise ValueError('115 现有路径与原文件 ID 或大小不符，已停止补清理')
         return checksum
+
+    @staticmethod
+    def _history_entries(folder_id: str, active):
+        """Use MP's rate-limited directory endpoint. Never infer absence from failed requests."""
+        from app.modules.filemanager.storages.u115 import U115Pan
+        pan = U115Pan()
+        for offset in range(0, 100000, 1000):
+            if not active():
+                raise Cancelled()
+            entries = pan._request_api('GET', '/open/ufile/files', 'data', params={
+                'cid': int(folder_id), 'limit': 1000, 'offset': offset, 'cur': True, 'show_dir': 1})
+            if not isinstance(entries, list):
+                raise RuntimeError('115 目录查询失败或接口处于冷却期，已暂停补清理')
+            yield from entries
+            if len(entries) < 1000:
+                return
+        raise ValueError('115 目录过大，无法确认完整清单')
+
+    @classmethod
+    def verify_history_batch(cls, manifest: list[dict], active) -> dict:
+        """Re-read live folders each pass and match every video by ID, byte size and SHA-1."""
+        remaining = {str(v.get('remote_file_id')): v for v in manifest}
+        if len(remaining) != len(manifest) or not all(re.fullmatch(r'[1-9][0-9]{0,24}', k) for k in remaining):
+            raise ValueError('115 上传记录中的文件 ID 重复或不完整')
+        results = {}
+        while remaining:
+            if not active():
+                raise Cancelled()
+            key = next(iter(remaining))
+            anchor = remaining[key]
+            path, folder_id, checksum = cls._history_location(anchor)
+            if folder_id == '0':
+                results[anchor['source']] = cls.verify_history_video(anchor)
+                del remaining[key]
+                continue
+            if not re.fullmatch(r'[1-9][0-9]{0,24}', folder_id):
+                raise ValueError('无法确认 115 文件夹 ID')
+            folder = cls.remote_item(str(path.parent))
+            if (not folder or folder.get('type') != 'dir' or str(folder.get('fileid')) != folder_id
+                    or PurePosixPath(folder.get('path') or '') != path.parent):
+                raise ValueError('115 目录路径与文件夹 ID 不一致')
+            found = {}
+            for entry in cls._history_entries(folder_id, active):
+                fid = str(entry.get('fid'))
+                if fid not in remaining:
+                    continue
+                video = remaining[fid]
+                name = entry.get('fn')
+                if (fid in found or entry.get('fc') != '1' or str(entry.get('pid', folder_id)) != folder_id
+                        or not isinstance(name, str) or '/' in name or chr(92) in name
+                        or PurePosixPath(name).suffix.lower() not in VIDEO_EXTENSIONS
+                        or not str(entry.get('fs')).isdigit() or int(entry['fs']) != video['size']
+                        or video['size'] <= 0):
+                    raise ValueError('115 文件的目录、类型、大小或标识不一致')
+                digest = str(entry.get('sha1') or entry.get('sha') or '').lower()
+                if fid == key:
+                    if name != path.name or (digest and digest != checksum):
+                        raise ValueError('115 目录清单与文件详情不一致')
+                    digest = checksum
+                elif not digest:
+                    if not active():
+                        raise Cancelled()
+                    current, parent_id, digest = cls._history_location(video)
+                    if current != path.parent / name or parent_id != folder_id:
+                        raise ValueError('115 文件路径在核验期间变化')
+                if not re.fullmatch('[a-f0-9]{40}', digest):
+                    raise ValueError('115 文件校验值缺失或无效')
+                found[fid] = digest
+            if key not in found:
+                raise ValueError('115 目录未找到原文件 ID，已暂停补清理')
+            for fid, digest in found.items():
+                results[remaining.pop(fid)['source']] = digest
+        return results
 
     @staticmethod
     def _download_service(name: str):
