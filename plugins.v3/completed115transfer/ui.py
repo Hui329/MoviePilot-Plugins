@@ -15,7 +15,7 @@ DEFAULTS = {
     'enable_fallback_metadata': True,
     'check_interval_minutes': 60, 'retry_interval_minutes': 60, 'max_retries': 3,
     'notify': True, 'onlyonce': False, 'retry_failed': False,
-    'cleanup_after_upload': False,
+    'cleanup_after_upload': False, 'strm_directory': '',
     'notify_cms': True,
     'operation': 'none', 'manual_job': '', 'manual_total': 0, 'manual_confirm': False, 'manual_push': False, 'manual_stop': False,
 }
@@ -215,9 +215,13 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
         _el('div', '0 为关闭，最多 90 天。从最后一次本地视频修改起算，仍须通过齐集和复查。', cls='hint'), fold=True))
 
     controls.append(group('04', '本地清理', '全局默认适用于所有未上传完成的季，单季设置优先。',
-        switch('cleanup_after_upload', '默认在 115 核验后清理本地文件与做种任务', color='warning'),
-        tip('清理会移除做种任务、下载源、硬链接及本季独立目录的刮削文件。先清理，再通知 CMS，不等待 STRM。'
-            '关闭后暂停跟随全局的清理，单独开启和手动补清理仍生效。已转存的旧记录需在订阅历史逐季确认。', '', True)))
+        switch('cleanup_after_upload', '默认在核验后清理本地文件与做种任务', color='warning'),
+        field('VTextField', 'strm_directory', '本地 STRM 核验目录（可选，留空则沿用 115 接口核验）',
+              placeholder='/media/Movie_strm/115网盘', variant='outlined', density='comfortable',
+              **{'hide-details': 'auto', 'class': 'mt-3 mb-2'}),
+        tip('填写本地 STRM 目录后：上传完成先通知 CMS，按 TMDB ID、季号与集号确认本地 STRM 齐全后再清理本地，'
+            '历史补清理也直接核验本地 STRM，清理阶段不查询 115 接口以避免触发风控。留空时沿用原流程（115 核验后清理再通知 CMS）。'
+            '关闭全局开关会暂停跟随全局的清理，单季开启和手动补清理仍生效。已转存的旧记录需在订阅历史逐季确认。', '', True)))
     actions = [('none', '仅保存设置'), ('onlyonce', '立即同步并检查'), ('retry_failed', '重试失败或暂停的任务'),
                ('manual_push', '直接推送当前视频'), ('manual_confirm', '修正集数并确认完结'), ('manual_stop', '停止跟踪本季')]
     choices = [{'title': f"{j['title']} · 第{j['season']}季 · {names.get(j.get('source_key'), '本地库')} · {state_label(j)}",
@@ -398,9 +402,10 @@ def _cleanup_badge(job, cfg):
             return '处理已暂停', 'default'
         return ('上传后清理', 'warning') if cleanup_choice(job, cfg) else ('保留本地', 'default')
     state = (job.get('cleanup') or {}).get('state')
-    if state in ('pending', 'failed') and not cleanup_allowed(job, cfg):
+    if state in ('pending', 'failed', 'waiting_strm') and not cleanup_allowed(job, cfg):
         return '清理已暂停', 'warning'
     return {'completed': ('已清理', 'success'), 'running': ('清理中', 'info'),
+            'waiting_strm': ('等待 STRM', 'info'),
             'pending': ('等待清理', 'warning'), 'failed': ('清理失败', 'error'),
             'paused': ('清理已暂停', 'warning')}.get(state, ('保留本地', 'default'))
 
@@ -448,15 +453,19 @@ def _quick_menu(job, title, plugin_id, cfg, directories):
     if 'check' in actions:
         if job.get('manual'):
             info.append(_el('div', '本季已手动推送或确认完结，检查通过会上传。', cls='text-warning'))
-        children.append(submit('立即检查本季', 'check'))
-    warning = '将移除关联做种任务、下载源、硬链接及本季独占的附属文件，不等待 STRM。'
+        children.append(submit('立即检查本地 STRM' if job['state'] == 'completed' else '立即检查本季', 'check'))
+    use_strm = bool(cfg.get('strm_directory'))
+    warning = ('将移除关联做种任务、下载源、硬链接及本季独占的附属文件'
+               + ('（仅核验本地 STRM，不查询 115）。' if use_strm else '，不等待 STRM。'))
     if 'retry' in actions:
         children.append(option('重试本季', '仅重试本季失败或暂停的步骤。' +
                                (warning if job.get('cleanup_requested') and cleanup_allowed(job, cfg)
                                 and (job.get('cleanup') or {}).get('state') != 'completed' else ''),
                                submit('确认重试', 'retry')))
     if 'cleanup_now' in actions:
-        children.append(option('补执行本地清理', '逐个复核 115 文件 ID、大小和本地内容。' + warning +
+        backfill_hint = ('按 TMDB ID、季号与集号核验本地 STRM 是否齐全（不查 115）。' if use_strm
+                         else '逐个复核 115 文件 ID、大小和本地内容。')
+        children.append(option('补执行本地清理', backfill_hint + warning +
                                '仅执行本季一次，不受全局开关限制，无法撤销。',
                                submit('确认核验并清理本季', 'cleanup_now', 'error'), danger=True))
     if 'cleanup_off' in actions or 'cleanup_on' in actions:
@@ -466,8 +475,8 @@ def _quick_menu(job, title, plugin_id, cfg, directories):
         if 'cleanup_default' in actions:
             default = '上传后清理' if cfg['cleanup_after_upload'] else '保留本地'
             choices.append(submit('恢复跟随全局 · ' + default, 'cleanup_default'))
-        children.append(option('本季清理设置', '单季设置优先，即使关闭全局也会生效。选择清理后，115 核验通过' +
-                               warning, *choices))
+        cleanup_prefix = '单季设置优先，即使关闭全局也会生效。选择清理后，本地 STRM 核验通过' if use_strm else '单季设置优先，即使关闭全局也会生效。选择清理后，115 核验通过'
+        children.append(option('本季清理设置', cleanup_prefix + warning, *choices))
     if 'automatic' in actions:
         children.append(option('恢复自动判断', '取消手动推送或总集数修正，重新按自动规则检查。',
                                submit('恢复并检查', 'automatic')))
@@ -555,7 +564,8 @@ def _card(job: dict, plugin_id: str, cfg: dict | None, directories: dict) -> dic
         body.append(_chip('手动推送'))
     if state == 'completed':
         cleanup, cms = job.get('cleanup') or {}, job.get('cms_notify') or {}
-        labels = {'pending': '等待本地清理', 'running': '本地清理中', 'completed': '本地清理完成',
+        labels = {'pending': '等待本地清理', 'waiting_strm': '等待本地 STRM 齐全',
+                  'running': '本地清理中', 'completed': '本地清理完成',
                   'failed': '清理失败待重试', 'paused': '清理已暂停', 'disabled': '本地文件保留'}
         status = '' if badge else labels.get(cleanup.get('state'), '本地文件保留')
         plan = (cleanup.get('plan') or {}).get('files') or []

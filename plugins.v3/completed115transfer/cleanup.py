@@ -6,12 +6,195 @@ import os
 import re
 import stat
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .logic import Cancelled, VIDEO_EXTENSIONS, file_signature, numbers
 
 SIDECARS = frozenset({'.nfo', '.jpg', '.jpeg', '.png', '.webp', '.tbn', '.bmp', '.gif',
     '.srt', '.ass', '.ssa', '.sub', '.idx', '.vtt', '.sup', '.txt', '.xml', '.bif',
     '.mka', '.aac', '.ac3', '.dts', '.flac', '.mp3', '.lrc', '.sfv'})
+
+
+class StrmPending(ValueError):
+    """Local STRM files for this season are not yet complete."""
+
+
+def _strm_tmdb_from_name(name: str) -> str | None:
+    match = re.search(r'[\{\[]\s*tmdb(?:id)?\s*[=:-]\s*([1-9]\d*)\s*[\}\]]', name, re.I)
+    return match.group(1) if match else None
+
+
+def _strm_tmdb_from_nfo(series_dir: Path) -> str | None:
+    nfo = series_dir / 'tvshow.nfo'
+    try:
+        if nfo.is_symlink() or not nfo.is_file():
+            return None
+        st = nfo.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 512 * 1024:
+            return None
+        text = nfo.read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return None
+    for pattern in (
+        r'<tmdbid>\s*([1-9]\d*)\s*</tmdbid>',
+        r'<uniqueid\b[^>]*\btype\s*=\s*["\']tmdb["\'][^>]*>\s*([1-9]\d*)\s*</uniqueid>',
+    ):
+        match = re.search(pattern, text, re.I)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _strm_episodes(filename: str, season: int) -> set[int]:
+    stem = Path(filename).stem
+    result: set[int] = set()
+    for match in re.finditer(
+        r'(?:^|[^a-zA-Z0-9])S0*(\d{1,3})((?:[._ -]?E\d{1,4})+(?:(?:-E?|-)\d{1,4})?)(?=$|[^0-9])',
+        stem, re.I,
+    ):
+        if int(match.group(1)) != season:
+            continue
+        block = match.group(2)
+        range_match = re.fullmatch(r'[._ -]?E0*(\d{1,4})-E?0*(\d{1,4})', block, re.I)
+        if range_match:
+            start, end = int(range_match.group(1)), int(range_match.group(2))
+            if 0 < start <= end <= 1000 and end - start <= 100:
+                result.update(range(start, end + 1))
+        else:
+            nums = [int(v) for v in re.findall(r'E0*(\d{1,4})', block, re.I)]
+            if nums and all(0 < n <= 1000 for n in nums):
+                result.update(nums)
+    return result
+
+
+def _read_strm_url(path: Path) -> str | None:
+    try:
+        if path.is_symlink():
+            return None
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 8192:
+            return None
+        raw = path.read_text(encoding='utf-8', errors='strict').lstrip('\ufeff').strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc or not parsed.path:
+        return None
+    return raw
+
+
+def _find_strm_series_dirs(root: Path, media_id: str, active) -> list[Path]:
+    """Bounded local walk (depth <= 3) matching exact TMDB ID by folder tag or tvshow.nfo."""
+    tagged: list[Path] = []
+    candidates: list[Path] = []
+    root_depth = len(root.parts)
+    for base, dirs, _ in os.walk(root, followlinks=False):
+        if not active():
+            raise Cancelled()
+        current = Path(base)
+        depth = len(current.parts) - root_depth
+        clean_dirs = []
+        for name in sorted(dirs):
+            if name.startswith('.') or name == '@eaDir':
+                continue
+            child = current / name
+            if child.is_symlink() or getattr(child, 'is_junction', lambda: False)():
+                continue
+            clean_dirs.append(name)
+            if _strm_tmdb_from_name(name) == media_id:
+                tagged.append(child)
+            elif depth + 1 <= 3:
+                candidates.append(child)
+        dirs[:] = clean_dirs if depth + 1 < 3 else []
+    if tagged:
+        return tagged
+    found: list[Path] = []
+    for candidate in candidates:
+        if not active():
+            raise Cancelled()
+        if _strm_tmdb_from_nfo(candidate) == media_id:
+            found.append(candidate)
+    return found
+
+
+def verify_strm_season(job: dict, strm_root: str, active, *, forbidden_roots: list[str] | None = None) -> list[str]:
+    """Verify every manifest episode has a valid, unique local STRM under strm_root (0 115 API calls)."""
+    if not active():
+        raise Cancelled()
+    manifest = job.get('manifest') or []
+    if not manifest or not all(x.get('verified') for x in manifest):
+        raise ValueError('本季视频尚未全部确认上传，禁止清理')
+    required = {e for item in manifest for e in (item.get('episodes') or [])}
+    if not required or any(not isinstance(e, int) or isinstance(e, bool) or e <= 0 for e in required):
+        raise ValueError('上传清单缺少有效集号，禁止清理')
+    root = Path(strm_root)
+    if (not root.is_absolute() or '..' in root.parts or root == Path(root.anchor)
+            or not root.exists() or not root.is_dir()):
+        raise ValueError(f'本地 STRM 目录不存在或无效：{strm_root}')
+    for part in [*reversed(root.parents), root]:
+        if part.is_symlink() or getattr(part, 'is_junction', lambda: False)():
+            raise ValueError(f'本地 STRM 目录包含符号链接或跳转，已停止：{part}')
+    resolved_root = root.resolve(strict=True)
+    if not any(resolved_root.iterdir()):
+        raise ValueError(f'本地 STRM 目录为空或未挂载：{strm_root}')
+    for raw in forbidden_roots or []:
+        fb = Path(raw).resolve()
+        if resolved_root == fb or resolved_root.is_relative_to(fb) or fb.is_relative_to(resolved_root):
+            raise ValueError('本地 STRM 目录不能与本地媒体库或下载目录重叠')
+    media_id = str(job.get('media_id') or '')
+    season = int(job.get('season') or 0)
+    if not media_id.isdigit() or season <= 0:
+        raise ValueError('任务缺少有效的 TMDB ID 或季号，无法核验本地 STRM')
+    series_dirs = _find_strm_series_dirs(resolved_root, media_id, active)
+    if not series_dirs:
+        raise StrmPending(f'本地 STRM 目录尚未找到本剧（TMDB {media_id}），等待 CMS 同步生成')
+    season_re = re.compile(r'^(?:season[ ._-]*|s)0*' + str(season) + r'(?:$|[^\d])', re.I)
+    season_dirs: list[Path] = []
+    for sdir in series_dirs:
+        for child in sorted(sdir.iterdir()):
+            if (child.is_dir() and not child.is_symlink()
+                    and not getattr(child, 'is_junction', lambda: False)()
+                    and season_re.match(child.name)):
+                season_dirs.append(child)
+    if not season_dirs:
+        raise StrmPending(f'本地 STRM 尚未生成第 {season} 季目录，等待 CMS 同步')
+    best_missing: list[int] | None = None
+    duplicate_error = False
+    bad_count = 0
+    for sdir in season_dirs:
+        if not active():
+            raise Cancelled()
+        covered: dict[int, tuple[str, str]] = {}
+        invalid_here = 0
+        for entry in sorted(sdir.iterdir()):
+            if entry.suffix.lower() != '.strm':
+                continue
+            eps = _strm_episodes(entry.name, season)
+            if not eps:
+                continue
+            url = _read_strm_url(entry)
+            if not url:
+                invalid_here += 1
+                continue
+            for ep in eps:
+                covered.setdefault(ep, (str(entry), url))
+        missing = sorted(required - set(covered))
+        if not missing:
+            used = {covered[ep][0]: covered[ep][1] for ep in required}
+            if len(set(used.values())) == len(used):
+                return sorted(used)
+            duplicate_error = True
+        else:
+            bad_count = max(bad_count, invalid_here)
+            if best_missing is None or len(missing) < len(best_missing):
+                best_missing = missing
+    if duplicate_error:
+        raise ValueError(f'本地第 {season} 季 STRM 存在重复播放地址，未继续清理')
+    if bad_count and best_missing:
+        raise StrmPending(f'本地 STRM 存在无效链接且缺少第 {season} 季集号：{best_missing}')
+    raise StrmPending(f'本地 STRM 尚未齐全，缺少第 {season} 季集号：{best_missing}')
 
 
 def guard(raw: str, boundary: str, *, missing: bool = False) -> Path:
@@ -69,7 +252,7 @@ def tree_files(path: Path, root: str) -> set[str]:
 
 
 def build_plan(job: dict, histories: list[dict], directories: list[dict], gateway, active,
-               *, history_hashes: dict | None = None) -> dict:
+               *, history_hashes: dict | None = None, strm_verified: bool = False) -> dict:
     """Freeze all affected local files before touching a task or a hardlink."""
     manifest = job.get('manifest') or []
     if not manifest or not all(x.get('verified') for x in manifest):
@@ -105,6 +288,11 @@ def build_plan(job: dict, histories: list[dict], directories: list[dict], gatewa
                     or digest(dest, active, cloud_sha1=True) != history_hashes[str(dest)]
                     or file_signature(dest) != current):
                 raise ValueError(f'本地视频身份或内容与上传记录不一致，已停止补清理：{dest.name}')
+        elif strm_verified:
+            # Local STRM confirmed every episode; allow NAS remount device-id changes while
+            # still requiring the exact same inode, nanosecond timestamp and byte size.
+            if dict(expected, dev=current['dev']) != current or file_signature(dest) != current:
+                raise ValueError(f'上传后本地视频已变化：{dest}')
         elif current != expected:
             raise ValueError(f'上传后本地视频已变化：{dest}')
         row = rows.get(video.get('history_id'))

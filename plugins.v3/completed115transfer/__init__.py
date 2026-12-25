@@ -15,7 +15,7 @@ from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
 from .host import MoviePilotGateway
-from .cleanup import build_plan, execute_plan, prune_empty
+from .cleanup import StrmPending, build_plan, execute_plan, prune_empty, verify_strm_season
 from .logic import (
     BUSY_STATES, Cancelled, Deferred, card_actions, card_revision, continuous_total, check_coverage, collect_files, directory_key,
     cleanup_choice, cleanup_allowed, file_signature, fingerprint, job_key, local_file, observe, plain,
@@ -30,7 +30,7 @@ class Completed115Transfer(_PluginBase):
     plugin_name = '完结剧集转存115'
     plugin_desc = '同步当前及新增电视剧订阅，按季判断完结后仅上传视频至115；删除订阅停止跟踪，支持按季清理及CMS联动。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.7.1'
+    plugin_version = '0.7.2'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100
@@ -94,6 +94,16 @@ class Completed115Transfer(_PluginBase):
         if not isinstance(result['source_directories'], list) or any(not isinstance(k, str) for k in result['source_directories']):
             raise ValueError('本地库选择必须为列表，请重新选择')
         result['source_directories'] = list(dict.fromkeys(result['source_directories']))
+        strm_raw = result.get('strm_directory', '')
+        if not isinstance(strm_raw, str):
+            raise ValueError('本地 STRM 目录必须为文本路径')
+        strm_dir = strm_raw.strip()
+        if strm_dir:
+            strm_path = Path(strm_dir)
+            if not strm_path.is_absolute() or '..' in strm_path.parts or strm_path == Path(strm_path.anchor):
+                raise ValueError('本地 STRM 目录必须为有效的绝对路径')
+            strm_dir = str(strm_path)
+        result['strm_directory'] = strm_dir
         return result
 
     def init_plugin(self, config: dict | None = None) -> None:
@@ -153,6 +163,10 @@ class Completed115Transfer(_PluginBase):
             for key in normalized['source_directories']:
                 self._gateway.source_directory(key, directories)
                 self._gateway.target_directory(normalized.get(f'target_{key}') or normalized['target_directory'], directories)
+            if normalized['strm_directory']:
+                strm_path = Path(normalized['strm_directory'])
+                if not strm_path.exists() or not strm_path.is_dir() or strm_path.is_symlink():
+                    raise ValueError(f"本地 STRM 目录不存在或不可访问：{normalized['strm_directory']}")
             self._enabled = True
             if sum(actions.values()) > 1:
                 self._error = '每次保存只能执行一项操作，请重新选择'
@@ -305,9 +319,11 @@ class Completed115Transfer(_PluginBase):
                         mode = '跟随全局' if override is None else '单独设置'
                         response = self._response(True, mode + ('，上传后清理' if requested else '，保留本地'))
                     elif action == 'cleanup_now':
+                        msg = ('等待核验本地 STRM 和本季本地文件' if self._config.get('strm_directory')
+                               else '等待重新核验 115 和本季本地文件')
                         self._update_job(key, self._generation, cleanup_requested=True,
                                          cleanup={'state': 'pending', 'manual': True, 'attempts': 0,
-                                                  'next_run': 0, 'message': '等待重新核验 115 和本季本地文件'})
+                                                  'next_run': 0, 'message': msg})
                         self._schedule()
                         response = self._response(True, '已安排补清理，核验通过后才会移除文件和做种任务')
                     elif action == 'stop':
@@ -320,6 +336,12 @@ class Completed115Transfer(_PluginBase):
                             return self._response(False, '本地集数已变化，请刷新后重试')
                         response = self.api_confirm({'job_id': key, 'confirm': True,
                                                      'push_current': action == 'push', 'total_episodes': total})
+                    elif action == 'check' and job['state'] == 'completed':
+                        cleanup = copy.deepcopy(job.get('cleanup') or {})
+                        cleanup.update(next_run=0, message='等待重新检查本地 STRM')
+                        self._update_job(key, self._generation, cleanup=cleanup)
+                        self._schedule()
+                        response = self._response(True, '已安排重新检查本地 STRM')
                     else:
                         changes = {}
                         if action == 'automatic':
@@ -822,8 +844,12 @@ class Completed115Transfer(_PluginBase):
                         or job['state'] in ('paused', 'cancelled') or not self._job_active(key, token)):
                     continue
                 if job['state'] == 'completed':
-                    self._process_cleanup(job, directories, cfg, token)
-                    self._process_cms(job, cfg, token)
+                    if cfg.get('strm_directory'):
+                        self._process_cms(job, cfg, token)
+                        self._process_cleanup(job, directories, cfg, token, force=scan_requested)
+                    else:
+                        self._process_cleanup(job, directories, cfg, token, force=scan_requested)
+                        self._process_cms(job, cfg, token)
                     continue
                 if job['state'] == 'archived':
                     if (cfg['auto_archive_empty'] and not scan_requested
@@ -841,8 +867,12 @@ class Completed115Transfer(_PluginBase):
                 with self._state_lock:
                     finished = copy.deepcopy(self._jobs[key])
                 if finished['state'] == 'completed':
-                    self._process_cleanup(finished, directories, cfg, token)
-                    self._process_cms(finished, cfg, token)
+                    if cfg.get('strm_directory'):
+                        self._process_cms(finished, cfg, token)
+                        self._process_cleanup(finished, directories, cfg, token, force=scan_requested)
+                    else:
+                        self._process_cleanup(finished, directories, cfg, token, force=scan_requested)
+                        self._process_cms(finished, cfg, token)
         except Cancelled:
             pass
         except Exception as exc:
@@ -976,12 +1006,17 @@ class Completed115Transfer(_PluginBase):
                                  message=f'已完成{index + 1}/{len(manifest)}个视频', current_source='')
                 logger.info(f"完结剧集转存115：视频{index + 1}/{len(manifest)}已确认上传：{item['target']}")
             requested = cleanup_choice(job, cfg)
-            result = '等待本季清理' if requested else '本地文件保留'
+            use_strm = bool(cfg.get('strm_directory'))
+            if requested:
+                result = '等待通知 CMS 及本地 STRM 齐全后清理' if use_strm and cfg.get('notify_cms') else (
+                    '等待本地 STRM 齐全后清理' if use_strm else '等待本季清理')
+            else:
+                result = '本地文件保留'
             self._update_job(key, token, state='completed', message=f'{len(manifest)}个视频已上传至115，{result}',
                              cleanup_requested=requested,
                              completed_at=time.time(), next_run=0, current_source='',
                              cleanup={'state': 'pending' if requested else 'disabled',
-                                      'message': '等待本季清理' if requested else '本任务不清理本地文件',
+                                      'message': result if requested else '本任务不清理本地文件',
                                       'attempts': 0, 'next_run': 0})
             logger.info(f"完结剧集转存115：{job['title']} 第{job['season']}季{len(manifest)}个视频上传完成")
             if not requested:
@@ -1002,14 +1037,21 @@ class Completed115Transfer(_PluginBase):
             if attempts == 1 or paused:
                 self._notify(job, cfg, f'转存失败，本地文件保留：{exc}')
 
-    def _process_cleanup(self, job: dict, directories: list[dict], cfg: dict, token: int) -> None:
+    def _process_cleanup(self, job: dict, directories: list[dict], cfg: dict, token: int,
+                         *, force: bool = False) -> None:
         """Keep upload success immutable while a separate cleanup journal resumes."""
+        with self._state_lock:
+            job = copy.deepcopy(self._jobs[job['id']])
         if not job.get('cleanup_requested') or job.get('state') != 'completed':
             return
         cleanup = copy.deepcopy(job.get('cleanup') or {'state': 'pending', 'attempts': 0, 'next_run': 0})
-        if cleanup['state'] in ('completed', 'paused') or cleanup.get('next_run', 0) > time.time():
+        if cleanup['state'] in ('completed', 'paused'):
+            return
+        if not force and cleanup.get('next_run', 0) > time.time():
             return
         key, active = job['id'], lambda: self._job_active(job['id'], token)
+        strm_dir = cfg.get('strm_directory') or ''
+        use_strm = bool(strm_dir)
 
         def checkpoint():
             changes = {'cleanup': cleanup}
@@ -1022,12 +1064,23 @@ class Completed115Transfer(_PluginBase):
             checkpoint()
             return
 
+        if use_strm and cfg['notify_cms'] and not cleanup.get('manual'):
+            if (job.get('cms_notify') or {}).get('state') != 'sent':
+                cleanup.update(state='waiting_strm', next_run=0,
+                               message='上传已完成，等待先通知 CMS 并生成本地 STRM 后再清理')
+                checkpoint()
+                return
+
         history_hashes = {}
+        roots: set[str] = set()
 
         def verify_remote():
             manifest = job.get('manifest') or []
             if not manifest or not all(x.get('verified') for x in manifest):
                 raise ValueError('本季视频尚未全部确认，禁止清理')
+            if use_strm:
+                verify_strm_season(job, strm_dir, active, forbidden_roots=list(roots))
+                return
             if cleanup.get('manual'):
                 hashes = self._gateway.verify_history_batch(manifest, active)
                 if (not hashes or set(hashes) != {v['source'] for v in manifest}
@@ -1046,9 +1099,11 @@ class Completed115Transfer(_PluginBase):
                     raise ValueError('115视频缺失、文件标识或大小不一致，未继续清理本地文件')
 
         try:
-            cleanup.update(state='running', message='上传完成，正在检查本季文件和做种任务')
+            cleanup.update(state='running',
+                           message='上传完成，正在核验本地 STRM 及本季文件' if use_strm
+                           else '上传完成，正在检查本季文件和做种任务')
             checkpoint()
-            if cfg['notify_cms'] and (job.get('cms_notify') or {}).get('state') != 'sent':
+            if not use_strm and cfg['notify_cms'] and (job.get('cms_notify') or {}).get('state') != 'sent':
                 self._gateway.check_cms(self.get_config('CMSNotify'))
             source = self._gateway.source_directory(job['source_key'], directories)
             target = self._gateway.target_directory(cfg.get(f"target_{job['source_key']}") or cfg['target_directory'], directories)
@@ -1059,18 +1114,21 @@ class Completed115Transfer(_PluginBase):
                 if (d.get('storage') or 'local') == 'local' and d.get('download_path')}
             if not cleanup.get('plan'):
                 verify_remote()
-                if cleanup.get('manual'):
+                if use_strm:
+                    cleanup['message'] = '本地 STRM 核验通过，正在校验本地文件及下载任务引用'
+                    checkpoint()
+                elif cleanup.get('manual'):
                     cleanup['message'] = '115 核验通过，正在校验本地内容及下载任务引用'
                     checkpoint()
                 histories = self._gateway.histories(job['media_id'])
                 cleanup['plan'] = build_plan(job, histories, directories, self._gateway, active,
-                                             history_hashes=history_hashes)
+                                             history_hashes=history_hashes, strm_verified=use_strm)
                 checkpoint()
             plan = cleanup['plan']
             # Old journals may include the trailing slash stored by MP.
             if any(str(Path(item['root'])) not in roots for item in plan['files']):
                 raise ValueError('本地目录配置已变化，未继续清理')
-            cleanup['message'] = '上传完成，正在移除本季做种任务并清理本地文件'
+            cleanup['message'] = '核验通过，正在移除本季做种任务并清理本地文件' if use_strm else '上传完成，正在移除本季做种任务并清理本地文件'
             checkpoint()
             if not plan.get('files_complete'):
                 execute_plan(plan, self._gateway, verify_remote, checkpoint, active)
@@ -1084,6 +1142,21 @@ class Completed115Transfer(_PluginBase):
             self._notify(job, cfg, '本季上传及本地清理完成')
         except Cancelled:
             return
+        except StrmPending as exc:
+            if not active():
+                return
+            if cleanup.get('manual'):
+                cleanup.update(state='paused', attempts=cleanup.get('attempts', 0) + 1,
+                               message=str(exc), next_run=time.time() + cfg['retry_interval_minutes'] * 60)
+                checkpoint()
+                logger.error(f"完结剧集转存115：{job['title']} 第{job['season']}季本地 STRM 未通过，补清理已暂停：{exc}")
+                self._notify(job, cfg, f'本地 STRM 未通过，补清理已暂停：{exc}')
+                return
+            wait_minutes = min(cfg['check_interval_minutes'], 10)
+            cleanup.update(state='waiting_strm', message=str(exc),
+                           next_run=time.time() + wait_minutes * 60)
+            checkpoint()
+            logger.info(f"完结剧集转存115：{job['title']} 第{job['season']}季等待本地 STRM：{exc}")
         except Exception as exc:
             if not active():
                 return
@@ -1111,7 +1184,8 @@ class Completed115Transfer(_PluginBase):
                 raise Cancelled()
             cms_config = self.get_config('CMSNotify')
             self._gateway.check_cms(cms_config)
-            if job.get('cleanup_requested') and (job.get('cleanup') or {}).get('state') != 'completed':
+            if (not cfg.get('strm_directory') and job.get('cleanup_requested')
+                    and (job.get('cleanup') or {}).get('state') != 'completed'):
                 cms.update(state='pending', next_run=0,
                            message='上传已完成；等待本季清理完成后通知CMS，避免云端整理改动核验路径')
                 self._update_job(job['id'], token, cms_notify=cms)

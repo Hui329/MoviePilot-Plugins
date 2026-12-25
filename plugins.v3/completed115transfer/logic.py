@@ -92,7 +92,7 @@ def card_revision(job: dict, cfg: dict) -> str:
                         job.get('tracking_stopped'), job.get('cleanup_requested'), cfg.get('watch_subscriptions'),
                         job.get('manual'), job.get('manual_total'), job.get('manual_push'),
                         cfg.get('target_' + source) or cfg.get('target_directory'),
-                        cfg.get('cleanup_after_upload'), cfg.get('notify_cms')])
+                        cfg.get('cleanup_after_upload'), cfg.get('notify_cms'), cfg.get('strm_directory')])
 
 
 def card_actions(job: dict, cfg: dict) -> set[str]:
@@ -107,8 +107,12 @@ def card_actions(job: dict, cfg: dict) -> set[str]:
     if job['state'] == 'archived':
         return {'check'}
     if job['state'] == 'completed':
-        if any((job.get(key) or {}).get('state') in ('paused', 'failed') for key in ('cleanup', 'cms_notify')):
+        cleanup_state = (job.get('cleanup') or {}).get('state')
+        cms_state = (job.get('cms_notify') or {}).get('state')
+        if cleanup_state in ('paused', 'failed') or cms_state in ('paused', 'failed'):
             return {'retry', 'stop'}
+        if cleanup_state == 'waiting_strm':
+            return {'check', 'stop'}
         return {'cleanup_now'} if can_backfill(job) else set()
     options = {'cleanup_off' if cleanup_choice(job, cfg) else 'cleanup_on'}
     if isinstance(job.get('cleanup_override'), bool):
