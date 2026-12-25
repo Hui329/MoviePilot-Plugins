@@ -439,6 +439,10 @@ def validate_plan(plan: dict) -> None:
         p = guard(item['path'], item['root'], missing=True)
         if not p.exists():
             if item['state'] not in ('deleting', 'deleted'):
+                # A concurrent hardlink monitor (e.g. RemoveLink) may unlink the paired
+                # source or sidecar between the initial reconciliation and this stat.
+                _reconcile_links(plan)
+            if item['state'] not in ('deleting', 'deleted'):
                 raise ValueError(f'清单文件意外消失，已停止：{p}')
             continue
         if item['state'] == 'deleted' or file_signature(p) != item['signature']:
@@ -446,14 +450,53 @@ def validate_plan(plan: dict) -> None:
         live.add(str(p))
         key = (p.stat().st_dev, p.stat().st_ino)
         inodes.setdefault(key, []).append(p)
+    by_path = {i['path']: i for i in plan['files']}
     for paths in inodes.values():
-        if paths[0].stat().st_nlink > len(paths):
-            raise ValueError(f'存在清单外的硬链接，已保留文件：{paths[0].name}')
+        present = [p for p in paths if os.path.lexists(p)]
+        if len(present) != len(paths):
+            _reconcile_links(plan)
+            for p in paths:
+                if not os.path.lexists(p):
+                    if by_path[str(p)]['state'] not in ('deleting', 'deleted'):
+                        raise ValueError(f'清单文件意外消失，已停止：{p}')
+                    live.discard(str(p))
+            if not present:
+                continue
+        try:
+            nlink = present[0].stat().st_nlink
+        except FileNotFoundError:
+            _reconcile_links(plan)
+            for p in present:
+                if not os.path.lexists(p):
+                    if by_path[str(p)]['state'] not in ('deleting', 'deleted'):
+                        raise ValueError(f'清单文件意外消失，已停止：{p}')
+                    live.discard(str(p))
+            present = [p for p in present if os.path.lexists(p)]
+            if not present:
+                continue
+            nlink = present[0].stat().st_nlink
+        if nlink > len(present):
+            raise ValueError(f'存在清单外的硬链接，已保留文件：{present[0].name}')
     for tree in plan['trees']:
         if tree['path'] in missing_dirs and not os.path.lexists(tree['path']):
             continue
-        current = tree_files(Path(tree['path']), tree['root'])
+        try:
+            current = tree_files(Path(tree['path']), tree['root'])
+        except (FileNotFoundError, ValueError):
+            if not all(task['state'] == 'removed' for task in plan['torrents']):
+                raise
+            _reconcile_links(plan)
+            if not os.path.lexists(tree['path']):
+                members = [i for i in plan['files'] if Path(tree['path']) in Path(i['path']).parents]
+                if members and all(i['state'] == 'deleted' and not os.path.lexists(i['path']) for i in members):
+                    continue
+            current = tree_files(Path(tree['path']), tree['root'])
+            live = {i['path'] for i in plan['files'] if i['state'] != 'deleted' and os.path.lexists(i['path'])}
         expected = set(tree['members']) & live
+        if current != expected and current < expected:
+            _reconcile_links(plan)
+            live = {i['path'] for i in plan['files'] if i['state'] != 'deleted' and os.path.lexists(i['path'])}
+            expected = set(tree['members']) & live
         if current != expected:
             raise ValueError(f'本季目录内容发生变化，已停止：{tree["path"]}')
 
@@ -515,7 +558,7 @@ def execute_plan(plan: dict, gateway, verify_remote, checkpoint, active) -> None
                 raise Cancelled()
             try:
                 if os.path.lexists(p):
-                    guard(item['path'], item['root'])
+                    guard(item['path'], item['root'], missing=True)
                     if file_signature(p) != item['signature']:
                         raise ValueError(f'删除前文件已变化：{p}')
                     p.unlink()

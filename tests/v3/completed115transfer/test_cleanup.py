@@ -268,6 +268,31 @@ class SeasonCleanup(unittest.TestCase):
             self.run_plan(plan, checkpoint=simulate_monitor)
         self.assertTrue(self.pairs[1][0].exists())
 
+    def test_link_monitor_mid_validation_sidecar_race_is_reconciled(self):
+        plan = self.plan()
+        for task in plan['torrents']:
+            task['state'] = 'removed'
+        self.pairs[0][1].unlink()
+        for item in plan['files']:
+            if item['path'] == str(self.pairs[0][1]):
+                item['state'] = 'deleted'
+        real_guard = cleanup.guard
+        triggered = False
+
+        def racing_guard(raw, boundary, *, missing=False):
+            nonlocal triggered
+            if not triggered and raw == str(self.sidecars[0]):
+                triggered = True
+                self.sidecars[0].unlink(missing_ok=True)
+                self.pairs[0][0].unlink(missing_ok=True)
+            return real_guard(raw, boundary, missing=missing)
+
+        with patch.object(cleanup, 'guard', side_effect=racing_guard):
+            cleanup.validate_plan(plan)
+        states = {i['path']: i['state'] for i in plan['files']}
+        self.assertEqual(states[str(self.sidecars[0])], 'deleted')
+        self.assertEqual(states[str(self.pairs[0][0])], 'deleted')
+
     def test_reappearing_deleted_path_is_never_deleted_again(self):
         plan = self.plan()
         self.run_plan(plan)
