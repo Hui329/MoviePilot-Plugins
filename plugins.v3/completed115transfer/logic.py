@@ -59,10 +59,36 @@ def continuous_total(job: dict) -> int:
     return len(episodes) if len(episodes) == max(episodes) else 0
 
 
+def cleanup_choice(job: dict, cfg: dict) -> bool:
+    """Resolve a season override or inherit the current default until upload completes."""
+    override = job.get('cleanup_override')
+    return override if isinstance(override, bool) else cfg.get('cleanup_after_upload') is True
+
+
+def cleanup_allowed(job: dict, cfg: dict) -> bool:
+    """Explicit one-time history requests and per-season opt-ins run independently."""
+    return (job.get('cleanup') or {}).get('manual') is True or cleanup_choice(job, cfg)
+
+
+def can_backfill(job: dict) -> bool:
+    """Only a finished, untouched transfer with a complete cloud identity can be selected."""
+    manifest = job.get('manifest') or []
+    cleanup = job.get('cleanup') or {}
+    return (job['state'] == 'completed' and not job.get('cleanup_requested')
+            and cleanup.get('state') in (None, 'disabled') and not cleanup.get('plan')
+            and bool(job.get('target_key') and job.get('target_config_fingerprint'))
+            and bool(manifest) and len(manifest) == len(job.get('files') or [])
+            and all(i.get('verified') and i.get('remote_file_id') and i.get('history_id')
+                    and i.get('target') and i.get('source') and i.get('signature') for i in manifest)
+            and len({str(i['remote_file_id']) for i in manifest}) == len(manifest)
+            and {i['source'] for i in manifest} == {i.get('source') for i in job['files']})
+
+
 def card_revision(job: dict, cfg: dict) -> str:
     """Invalidate open menus on a new enrollment, status, directory or cleanup change."""
     source = job['source_key']
-    return fingerprint([job['id'], job.get('created_at'), job.get('updated_at'), job['state'],
+    return fingerprint([job['id'], job.get('cleanup_override'), (job.get('cleanup') or {}).get('state'),
+                        job.get('manifest') if job['state'] == 'completed' else None, job.get('created_at'), job.get('updated_at'), job['state'],
                         job.get('tracking_stopped'), job.get('cleanup_requested'), cfg.get('watch_subscriptions'),
                         job.get('manual'), job.get('manual_total'), job.get('manual_push'),
                         cfg.get('target_' + source) or cfg.get('target_directory'),
@@ -83,12 +109,15 @@ def card_actions(job: dict, cfg: dict) -> set[str]:
     if job['state'] == 'completed':
         if any((job.get(key) or {}).get('state') in ('paused', 'failed') for key in ('cleanup', 'cms_notify')):
             return {'retry', 'stop'}
-        return set()
+        return {'cleanup_now'} if can_backfill(job) else set()
+    options = {'cleanup_off' if cleanup_choice(job, cfg) else 'cleanup_on'}
+    if isinstance(job.get('cleanup_override'), bool):
+        options.add('cleanup_default')
     if job['state'] in ('failed', 'paused'):
-        return {'retry', 'stop'}
+        return options | {'retry', 'stop'}
     if job['state'] == 'pending' and job.get('manual'):
-        return set()
-    actions = {'check', 'stop'}
+        return options
+    actions = options | {'check', 'stop'}
     if job.get('files'):
         actions.update(('push', 'confirm'))
         if continuous_total(job):

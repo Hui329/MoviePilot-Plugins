@@ -18,7 +18,7 @@ from .host import MoviePilotGateway
 from .cleanup import build_plan, execute_plan, prune_empty
 from .logic import (
     BUSY_STATES, Cancelled, Deferred, card_actions, card_revision, continuous_total, check_coverage, collect_files, directory_key,
-    file_signature, fingerprint, job_key, local_file, observe, plain,
+    cleanup_choice, cleanup_allowed, file_signature, fingerprint, job_key, local_file, observe, plain,
     season_snapshot, validate_preview, value, transfer_season, library_empty_for_season, poster_url,
 )
 from .ui import DEFAULTS, form, page
@@ -30,7 +30,7 @@ class Completed115Transfer(_PluginBase):
     plugin_name = '完结剧集转存115'
     plugin_desc = '同步当前及新增电视剧订阅，按季判断完结后仅上传视频至115；删除订阅停止跟踪，支持按季清理及CMS联动。'
     plugin_icon = 'https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/v3/src/assets/images/misc/u115.png'
-    plugin_version = '0.6.0'
+    plugin_version = '0.7.0'
     plugin_author = 'local'
     plugin_config_prefix = 'completed115transfer_'
     plugin_order = 100
@@ -121,7 +121,13 @@ class Completed115Transfer(_PluginBase):
                     self._migrate_subscriptions()
                 self._scan_requested = bool(state.get('scan_requested', False))
                 self._scan_revision = int(state.get('scan_revision', 0))
+                # v0.6 stored a snapshot at enrollment. It was never an explicit season choice.
+                for record in self._subscriptions.values():
+                    record.pop('cleanup_requested', None)
                 for job in self._jobs.values():
+                    if (job.get('origin') == 'subscribe' and not job.get('tracking_stopped')
+                            and job['state'] not in ('completed', 'cancelled')):
+                        job['cleanup_requested'] = cleanup_choice(job, normalized)
                     if job.get('cleanup', {}).get('state') == 'running':
                         job['cleanup'].update(state='pending', next_run=0, message='正在恢复本季清理')
                     if job.get('origin') == 'history':
@@ -292,7 +298,19 @@ class Completed115Transfer(_PluginBase):
                         return self._response(False, '任务或配置已变化，请刷新后重试')
                     if action != 'check' and payload.get('confirm') is not True:
                         return self._response(False, '请确认本次操作')
-                    if action == 'stop':
+                    if action in ('cleanup_on', 'cleanup_off', 'cleanup_default'):
+                        override = {'cleanup_on': True, 'cleanup_off': False, 'cleanup_default': None}[action]
+                        requested = cleanup_choice(dict(job, cleanup_override=override), self._config)
+                        self._update_job(key, self._generation, cleanup_override=override, cleanup_requested=requested)
+                        mode = '跟随全局' if override is None else '单独设置'
+                        response = self._response(True, mode + ('，上传后清理' if requested else '，保留本地'))
+                    elif action == 'cleanup_now':
+                        self._update_job(key, self._generation, cleanup_requested=True,
+                                         cleanup={'state': 'pending', 'manual': True, 'attempts': 0,
+                                                  'next_run': 0, 'message': '等待重新核验 115 和本季本地文件'})
+                        self._schedule()
+                        response = self._response(True, '已安排补清理，核验通过后才会移除文件和做种任务')
+                    elif action == 'stop':
                         response = self._stop_job(key)
                     elif action == 'retry':
                         response = self.api_retry({'job_id': key})
@@ -356,6 +374,10 @@ class Completed115Transfer(_PluginBase):
                 else '用户已确认本季完结，准备按清单检查',
             )
             if push_current and job['state'] == 'completed':
+                if (job.get('cleanup') or {}).get('state') not in (None, 'disabled', 'completed'):
+                    return self._response(False, '请先处理本季未结束的清理任务')
+                # Re-pushing an already retained season must not silently enroll old files.
+                updates.update(cleanup_override=False, cleanup_requested=False)
                 updates['cms_notify'] = {'state': 'pending', 'attempts': 0, 'next_run': 0,
                                          'message': '等待手动补传完成后通知CMS'}
             job.update(updates, empty_since=None)
@@ -486,7 +508,7 @@ class Completed115Transfer(_PluginBase):
         return str(sid) if sid is not None else f"legacy:{record['media_id']}:{record['season']}"
 
     def _remember_subscription(self, record: dict, status: str) -> None:
-        """Called under the state lock; freeze cleanup choice at first enrollment."""
+        """Called under the state lock; keep cleanup policy on each source/season job."""
         key = self._subscription_key(record)
         old = self._subscriptions.get(key, {})
         same = self._same_subscription(old, record)
@@ -497,7 +519,7 @@ class Completed115Transfer(_PluginBase):
             record = dict(old, **record)
             record['poster'] = record.get('poster') or old.get('poster', '')
         else:
-            record = dict(record, created_at=time.time(), cleanup_requested=self._config['cleanup_after_upload'])
+            record = dict(record, created_at=time.time())
         record['status'] = status
         self._subscriptions[key] = record
         if record.get('subscribe_id') is not None:
@@ -512,7 +534,7 @@ class Completed115Transfer(_PluginBase):
             if job.get('origin') != 'subscribe':
                 continue
             if not any(self._same_subscription(x, job) for x in self._subscriptions.values()):
-                record = {k: job.get(k) for k in ('media_id', 'season', 'title', 'created_at', 'cleanup_requested')}
+                record = {k: job.get(k) for k in ('media_id', 'season', 'title', 'created_at')}
                 record.update(subscribe_id=None, status='completed')
                 self._subscriptions[self._subscription_key(record)] = record
 
@@ -779,7 +801,7 @@ class Completed115Transfer(_PluginBase):
                 for source_key in cfg['source_directories']:
                     self._enqueue(subscription['media_id'], subscription['season'], source_key,
                                   subscription['title'], 'subscribe', token,
-                                  bool(subscription.get('cleanup_requested', False)))
+                                  cfg['cleanup_after_upload'])
             self._sync_posters(token)
             with self._state_lock:
                 for event_id, event in pending_events.items():
@@ -953,13 +975,16 @@ class Completed115Transfer(_PluginBase):
                 self._update_job(key, token, manifest=manifest, state='transferring',
                                  message=f'已完成{index + 1}/{len(manifest)}个视频', current_source='')
                 logger.info(f"完结剧集转存115：视频{index + 1}/{len(manifest)}已确认上传：{item['target']}")
-            self._update_job(key, token, state='completed', message=f'{len(manifest)}个视频已上传至115，本地文件保留',
+            requested = cleanup_choice(job, cfg)
+            result = '等待本季清理' if requested else '本地文件保留'
+            self._update_job(key, token, state='completed', message=f'{len(manifest)}个视频已上传至115，{result}',
+                             cleanup_requested=requested,
                              completed_at=time.time(), next_run=0, current_source='',
-                             cleanup={'state': 'pending' if job.get('cleanup_requested') else 'disabled',
-                                      'message': '等待本季清理' if job.get('cleanup_requested') else '本任务不清理本地文件',
+                             cleanup={'state': 'pending' if requested else 'disabled',
+                                      'message': '等待本季清理' if requested else '本任务不清理本地文件',
                                       'attempts': 0, 'next_run': 0})
             logger.info(f"完结剧集转存115：{job['title']} 第{job['season']}季{len(manifest)}个视频上传完成")
-            if not job.get('cleanup_requested'):
+            if not requested:
                 self._notify(job, cfg, f'转存完成：{len(manifest)}个视频，源文件及本地库均保留')
         except Cancelled:
             return
@@ -987,12 +1012,17 @@ class Completed115Transfer(_PluginBase):
         key, active = job['id'], lambda: self._job_active(job['id'], token)
 
         def checkpoint():
-            self._update_job(key, token, cleanup=cleanup)
+            changes = {'cleanup': cleanup}
+            if cleanup['state'] == 'completed':
+                changes['message'] = '115 上传完成，本季本地文件已清理'
+            self._update_job(key, token, **changes)
 
-        if not cfg['cleanup_after_upload']:
+        if not cleanup_allowed(job, cfg):
             cleanup.update(state='pending', message='上传完成；本地清理开关已关闭，暂不清理')
             checkpoint()
             return
+
+        history_hashes = {}
 
         def verify_remote():
             manifest = job.get('manifest') or []
@@ -1001,13 +1031,20 @@ class Completed115Transfer(_PluginBase):
             for item in manifest:
                 if not active():
                     raise Cancelled()
-                if not self._gateway.matches(self._gateway.remote_item(item['target']), item['target'], item['size']):
-                    raise ValueError('115视频缺失、大小不一致或查询失败，未继续清理本地文件')
+                if cleanup.get('manual'):
+                    checksum = self._gateway.verify_history_video(item)
+                    if history_hashes.setdefault(item['source'], checksum) != checksum:
+                        raise ValueError('115 文件在核验期间发生变化，已停止补清理')
+                else:
+                    current = self._gateway.remote_item(item['target'])
+                    if (not self._gateway.matches(current, item['target'], item['size'])
+                            or (item.get('remote_file_id') and str(value(current, 'fileid')) != str(item['remote_file_id']))):
+                        raise ValueError('115视频缺失、文件标识或大小不一致，未继续清理本地文件')
 
         try:
             cleanup.update(state='running', message='上传完成，正在检查本季文件和做种任务')
             checkpoint()
-            if cfg['notify_cms']:
+            if cfg['notify_cms'] and (job.get('cms_notify') or {}).get('state') != 'sent':
                 self._gateway.check_cms(self.get_config('CMSNotify'))
             source = self._gateway.source_directory(job['source_key'], directories)
             target = self._gateway.target_directory(cfg.get(f"target_{job['source_key']}") or cfg['target_directory'], directories)
@@ -1019,7 +1056,8 @@ class Completed115Transfer(_PluginBase):
             verify_remote()
             if not cleanup.get('plan'):
                 histories = self._gateway.histories(job['media_id'])
-                cleanup['plan'] = build_plan(job, histories, directories, self._gateway, active)
+                cleanup['plan'] = build_plan(job, histories, directories, self._gateway, active,
+                                             history_hashes=history_hashes)
                 checkpoint()
             plan = cleanup['plan']
             if any(item['root'] not in roots for item in plan['files']):
@@ -1040,7 +1078,9 @@ class Completed115Transfer(_PluginBase):
             if not active():
                 return
             attempts = cleanup.get('attempts', 0) + 1
-            cleanup.update(state='paused' if attempts > cfg['max_retries'] else 'failed', attempts=attempts,
+            # A manual deletion that failed validation must not silently run later.
+            paused = cleanup.get('manual') or attempts > cfg['max_retries']
+            cleanup.update(state='paused' if paused else 'failed', attempts=attempts,
                            message=str(exc), next_run=time.time() + cfg['retry_interval_minutes'] * 60)
             checkpoint()
             logger.error(f"完结剧集转存115：{job['title']} 第{job['season']}季上传成功，但清理未完成：{exc}")

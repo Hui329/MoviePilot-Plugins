@@ -6,7 +6,8 @@ from datetime import datetime
 
 from urllib.parse import quote
 
-from .logic import STATE_LABELS, card_actions, card_revision, continuous_total, directory_key, poster_url
+from .logic import (STATE_LABELS, card_actions, card_revision, cleanup_allowed, cleanup_choice,
+                    continuous_total, directory_key, local_file, poster_url)
 
 DEFAULTS = {
     'enabled': False, 'watch_subscriptions': True, 'auto_archive_empty': True,
@@ -213,10 +214,10 @@ def form(directories: list[dict], jobs: list[dict], error: str) -> tuple[list[di
         number('quiet_days', '缺少播出日期时的静默天数', 0, 90),
         _el('div', '0 为关闭，最多 90 天。从最后一次本地视频修改起算，仍须通过齐集和复查。', cls='hint'), fold=True))
 
-    controls.append(group('04', '本地清理', '默认关闭。仅对开启后新跟踪的订阅生效。',
-        switch('cleanup_after_upload', '115 核验后清理本季文件与做种任务', color='warning'),
+    controls.append(group('04', '本地清理', '全局默认适用于所有未上传完成的季，单季设置优先。',
+        switch('cleanup_after_upload', '默认在 115 核验后清理本地文件与做种任务', color='warning'),
         tip('清理会移除做种任务、下载源、硬链接及本季独立目录的刮削文件。先清理，再通知 CMS，不等待 STRM。'
-            '关闭后暂停已安排的清理，重新开启后可继续。', 'cleanup_after_upload', True)))
+            '关闭后暂停跟随全局的清理，单独开启和手动补清理仍生效。已转存的旧记录需在订阅历史逐季确认。', '', True)))
     actions = [('none', '仅保存设置'), ('onlyonce', '立即同步并检查'), ('retry_failed', '重试失败或暂停的任务'),
                ('manual_push', '直接推送当前视频'), ('manual_confirm', '修正集数并确认完结'), ('manual_stop', '停止跟踪本季')]
     choices = [{'title': f"{j['title']} · 第{j['season']}季 · {names.get(j.get('source_key'), '本地库')} · {state_label(j)}",
@@ -389,6 +390,29 @@ def _action(plugin_id, label, action, params=None, color='primary', **props):
     return button
 
 
+def _cleanup_badge(job, cfg):
+    if not cfg or job.get('origin') != 'subscribe' or job.get('tracking_stopped') or job['state'] in ('cancelled', 'archived'):
+        return None
+    if job['state'] != 'completed':
+        if not cfg.get('watch_subscriptions'):
+            return '处理已暂停', 'default'
+        return ('上传后清理', 'warning') if cleanup_choice(job, cfg) else ('保留本地', 'default')
+    state = (job.get('cleanup') or {}).get('state')
+    if state in ('pending', 'failed') and not cleanup_allowed(job, cfg):
+        return '清理已暂停', 'warning'
+    return {'completed': ('已清理', 'success'), 'running': ('清理中', 'info'),
+            'pending': ('等待清理', 'warning'), 'failed': ('清理失败', 'error'),
+            'paused': ('清理已暂停', 'warning')}.get(state, ('保留本地', 'default'))
+
+
+def _local_manifest_present(job, directories):
+    try:
+        root = directories[job['source_key']]
+        return all(str(local_file(item['source'], root)) == item['resolved_source'] for item in job['manifest'])
+    except (ValueError, OSError, RuntimeError, KeyError, TypeError):
+        return False
+
+
 def _quick_menu(job, title, plugin_id, cfg, directories):
     actions = card_actions(job, cfg)
     if not actions:
@@ -408,12 +432,13 @@ def _quick_menu(job, title, plugin_id, cfg, directories):
             _el('div', cls='quick-options', children=[_el('div', hint), *buttons])])
 
     target = cfg.get('target_' + job['source_key']) or cfg.get('target_directory')
-    cleanup = '保留本地文件'
-    if job.get('cleanup_requested'):
-        cleanup = '核验后清理源文件、硬链接和做种任务' if cfg.get('cleanup_after_upload') else '本地清理已暂停'
-    info = [_el('div', '115 目标　' + (directories.get(target) or '请检查目录设置')),
-            _el('div', f"本地 {len(job.get('files') or [])} 个视频 · {cleanup}",
-                cls='text-warning' if job.get('cleanup_requested') else '')]
+    badge = _cleanup_badge(job, cfg)
+    mode = '' if not badge else badge[0]
+    if job['state'] != 'completed' and badge:
+        mode += '（单季设置）' if isinstance(job.get('cleanup_override'), bool) else '（跟随全局）'
+    info = [_el('div', '115 上传目录　' + (directories.get(target) or '请检查目录设置')),
+            _el('div', f"清单 {len(job.get('files') or [])} 个视频 · {mode}" if mode else '已自动归档',
+                cls='text-warning' if badge and badge[1] == 'warning' else '')]
     if len(cfg['source_directories']) > 1:
         info.insert(0, _el('div', '本地库　' + (directories.get(job['source_key']) or '未找到')))
     children = [_el('div', title, cls='quick-name'),
@@ -424,14 +449,31 @@ def _quick_menu(job, title, plugin_id, cfg, directories):
         if job.get('manual'):
             info.append(_el('div', '本季已手动推送或确认完结，检查通过会上传。', cls='text-warning'))
         children.append(submit('立即检查本季', 'check'))
+    warning = '将移除关联做种任务、下载源、硬链接及本季独占的附属文件，不等待 STRM。'
     if 'retry' in actions:
-        children.append(option('重试本季', '仅重试本季失败或暂停的步骤。上传已完成时只处理后续步骤。',
+        children.append(option('重试本季', '仅重试本季失败或暂停的步骤。' +
+                               (warning if job.get('cleanup_requested') and cleanup_allowed(job, cfg)
+                                and (job.get('cleanup') or {}).get('state') != 'completed' else ''),
                                submit('确认重试', 'retry')))
+    if 'cleanup_now' in actions:
+        children.append(option('补执行本地清理', '逐个复核 115 文件 ID、大小和本地内容。' + warning +
+                               '仅执行本季一次，不受全局开关限制，无法撤销。',
+                               submit('确认核验并清理本季', 'cleanup_now', 'error'), danger=True))
+    if 'cleanup_off' in actions or 'cleanup_on' in actions:
+        enable = 'cleanup_on' in actions
+        choices = [submit('仅本季上传后清理', 'cleanup_on', 'warning') if enable else
+                   submit('仅本季保留本地文件', 'cleanup_off')]
+        if 'cleanup_default' in actions:
+            default = '上传后清理' if cfg['cleanup_after_upload'] else '保留本地'
+            choices.append(submit('恢复跟随全局 · ' + default, 'cleanup_default'))
+        children.append(option('本季清理设置', '单季设置优先，即使关闭全局也会生效。选择清理后，115 核验通过' +
+                               warning, *choices))
     if 'automatic' in actions:
         children.append(option('恢复自动判断', '取消手动推送或总集数修正，重新按自动规则检查。',
                                submit('恢复并检查', 'automatic')))
     if 'push' in actions:
-        children.append(option('直接推送当前视频', '跳过完结和齐全检查，重新读取并上传本季现有视频。缺集也会按转存完成处理。',
+        children.append(option('直接推送当前视频', '跳过完结和齐全检查，缺集也会按转存完成处理。' +
+                               (warning if cleanup_choice(job, cfg) else ''),
                                submit('确认推送当前视频', 'push')))
     if 'confirm' in actions:
         buttons = [submit('按自动识别的集数确认', 'confirm')]
@@ -485,6 +527,12 @@ def _card(job: dict, plugin_id: str, cfg: dict | None, directories: dict) -> dic
     header = [_el('div', children=[_el('span', title, cls='title'), _chip(label, color, **{'class': 'ma-0'})],
                   cls='heading'),
               _el('div', children=[_el('span', summary), _el('span', '明细', cls='more')], cls='info')]
+    badge = _cleanup_badge(job, cfg)
+    missing = (cfg and 'cleanup_now' in card_actions(job, cfg) and not _local_manifest_present(job, directories))
+    if missing:
+        badge = ('本地缺失或不可用', 'default')
+    if badge:
+        header[0]['content'].append(_chip(*badge, **{'class': 'ma-0'}))
     if progress is not None:
         header.append(_el('VProgressLinear', cls='mt-2', color=color, height=5, rounded=True,
                           **{'model-value': round(progress * 100), 'aria-label': summary}))
@@ -509,14 +557,15 @@ def _card(job: dict, plugin_id: str, cfg: dict | None, directories: dict) -> dic
         cleanup, cms = job.get('cleanup') or {}, job.get('cms_notify') or {}
         labels = {'pending': '等待本地清理', 'running': '本地清理中', 'completed': '本地清理完成',
                   'failed': '清理失败待重试', 'paused': '清理已暂停', 'disabled': '本地文件保留'}
-        status = labels.get(cleanup.get('state'), '本地文件保留')
+        status = '' if badge else labels.get(cleanup.get('state'), '本地文件保留')
         plan = (cleanup.get('plan') or {}).get('files') or []
         if plan:
             status += f" · 已清理{sum(x.get('state') == 'deleted' for x in plan)}/{len(plan)}个本地文件"
         if cms:
             status += ' · ' + {'sent': '已通知 CMS', 'failed': 'CMS 通知失败', 'paused': 'CMS 通知暂停'}.get(
                 cms.get('state'), '等待通知 CMS')
-        header.append(_el('div', status, cls='note' if _history(job) else 'note text-warning'))
+        if status:
+            header.append(_el('div', status.removeprefix(' · '), cls='note' if _history(job) else 'note text-warning'))
         for data in (cleanup, cms):
             if data.get('message') and data.get('state') != 'disabled':
                 body.append(_el('div', data['message'], cls='mb-2'))
@@ -533,7 +582,7 @@ def _card(job: dict, plugin_id: str, cfg: dict | None, directories: dict) -> dic
         body.append(_el('div', '暂无视频明细'))
     details = _el('details', children=[
         _el('summary', children=[_poster(job), _el('div', children=header)]), _el('div', cls='body', children=body)])
-    menu = _quick_menu(job, title, plugin_id, cfg, directories) if cfg else []
+    menu = _quick_menu(job, title, plugin_id, cfg, directories) if cfg and not missing else []
     return _el('div', cls='season', children=[details, *menu])
 
 

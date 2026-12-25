@@ -245,6 +245,37 @@ class MoviePilotGateway:
                 and isinstance(item.get('size'), int) and item['size'] == size and size > 0)
 
     @staticmethod
+    def _history_info(file_id: str) -> dict:
+        """Use the same authenticated, rate-limited MP 115 client for a read-only ID lookup."""
+        from app.modules.filemanager.storages.u115 import U115Pan
+        response = U115Pan()._request_api('POST', '/open/folder/get_info',
+                                           data={'file_id': file_id}, no_error_log=True)
+        return (response.get('data') or {}) if isinstance(response, dict) else {}
+
+    @classmethod
+    def verify_history_video(cls, video: dict) -> str:
+        """CMS can move/rename a file. Prove live membership by resolving its new path back to its ID."""
+        file_id = str(video.get('remote_file_id') or '')
+        if not re.fullmatch(r'[1-9][0-9]{0,24}', file_id):
+            raise ValueError('上传清单缺少有效的 115 文件 ID，无法补清理')
+        data = cls._history_info(file_id)
+        parents = data.get('paths') or []
+        checksum = str(data.get('sha1') or '').lower()
+        if (str(data.get('file_id')) != file_id or data.get('file_category') != '1'
+                or data.get('size_byte') != video['size'] or not re.fullmatch('[a-f0-9]{40}', checksum)
+                or not parents or str(parents[0].get('file_id')) != '0'):
+            raise ValueError('115 文件 ID、大小、校验值或目录无法确认，未继续补清理')
+        parts = [p.get('file_name') for p in parents[1:]] + [data.get('file_name')]
+        if any(not isinstance(p, str) or p in ('', '.', '..') or '/' in p or chr(92) in p for p in parts):
+            raise ValueError('115 最新路径不明确，已停止补清理')
+        path = PurePosixPath('/', *parts)
+        current = cls.remote_item(str(path))
+        if (path.suffix.lower() not in VIDEO_EXTENSIONS or not cls.matches(current, str(path), video['size'])
+                or str(current.get('fileid')) != file_id):
+            raise ValueError('115 现有路径与原文件 ID 或大小不符，已停止补清理')
+        return checksum
+
+    @staticmethod
     def _download_service(name: str):
         """Resolve only an explicitly named enabled qB/Transmission instance."""
         from app.sdk.services import DownloaderHelper

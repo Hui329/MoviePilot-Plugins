@@ -211,12 +211,12 @@ class SubscriptionSync(unittest.TestCase):
         self.assertEqual({j['season'] for j in self.plugin._jobs.values()}, {1, 2})
         self.assertFalse(self.gateway.copied)
 
-    def test_cleanup_choice_is_frozen_when_subscription_first_enrolled(self):
+    def test_cleanup_inherited_from_current_config(self):
         job = self.enroll()
         self.plugin.init_plugin(dict(self.config, cleanup_after_upload=True))
         self.plugin.run_cycle()
-        self.assertFalse(self.plugin._jobs[job['id']]['cleanup_requested'])
-        self.assertFalse(self.plugin._subscriptions['17']['cleanup_requested'])
+        self.assertTrue(self.plugin._jobs[job['id']]['cleanup_requested'])
+        self.assertNotIn('cleanup_requested', self.plugin._subscriptions['17'])
 
     def test_movies_non_tmdb_and_specials_are_not_admitted(self):
         self.gateway.current_subscriptions = [self.subscription(type='电影'),

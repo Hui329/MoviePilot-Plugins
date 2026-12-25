@@ -461,7 +461,7 @@ class Workflow(unittest.TestCase):
         job = self.manual()
         self.assertEqual(job['state'], 'failed')
         self.assertEqual({c['params']['action'] for _, c in buttons(self.plugin.get_page())},
-                         {'refresh', 'sync', 'retry', 'stop'})
+                         {'refresh', 'sync', 'retry', 'stop', 'cleanup_on'})
         self.gateway.query_error = False
         endpoint = {api['path']: api['endpoint'] for api in self.plugin.get_api()}['/retry']
         response = endpoint({'job_id': job['id']})
@@ -470,7 +470,7 @@ class Workflow(unittest.TestCase):
         self.plugin.run_cycle()
         self.assertEqual(job['state'], 'completed')
         self.assertEqual({c['params']['action'] for _, c in buttons(self.plugin.get_page())},
-                         {'refresh', 'sync'})
+                         {'refresh', 'sync', 'cleanup_now'})
         self.plugin.stop_service()
         self.assertFalse(buttons(self.plugin.get_page()))
 
@@ -478,7 +478,7 @@ class Workflow(unittest.TestCase):
         key = self.discover()
         self.assertEqual(self.plugin._jobs[key]['state'], 'waiting_stability')
         self.assertEqual({c['params']['action'] for _, c in buttons(self.plugin.get_page())},
-                         {'refresh', 'sync', 'check', 'push', 'stop', 'confirm', 'correct'})
+                         {'refresh', 'sync', 'check', 'push', 'stop', 'confirm', 'correct', 'cleanup_on'})
         endpoint = {api['path']: api['endpoint'] for api in self.plugin.get_api()}['/confirm']
         self.assertTrue(endpoint({'job_id': key, 'confirm': True, 'total_episodes': 0})['success'])
         self.plugin.run_cycle()

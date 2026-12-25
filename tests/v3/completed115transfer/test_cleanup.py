@@ -200,6 +200,31 @@ class SeasonCleanup(unittest.TestCase):
         self.assertEqual(len(self.gateway.detached), 1)
         self.assertTrue(self.other_video.exists())
 
+    def test_link_monitor_removes_counterpart_and_empty_folders(self):
+        plan = self.plan()
+        def simulate_monitor():
+            for src, dst in self.pairs:
+                if not dst.exists() and src.exists():
+                    src.unlink()
+                    for sidecar in self.sidecars:
+                        sidecar.unlink(missing_ok=True)
+                    for folder in (self.season, self.pack):
+                        if folder.exists() and not list(folder.iterdir()):
+                            folder.rmdir()
+        self.run_plan(plan, checkpoint=simulate_monitor)
+        self.assertTrue(plan['files_complete'])
+        self.assertTrue(self.shared.exists() and self.other_video.exists())
+        self.assertTrue(all(i['state'] == 'deleted' for i in plan['files']))
+
+    def test_link_monitor_cannot_mask_unrelated_missing_episode(self):
+        plan = self.plan()
+        def simulate_monitor():
+            if not self.pairs[0][1].exists():
+                self.pairs[1][1].unlink(missing_ok=True)
+        with self.assertRaisesRegex(ValueError, '消失'):
+            self.run_plan(plan, checkpoint=simulate_monitor)
+        self.assertTrue(self.pairs[1][0].exists())
+
     def test_reappearing_deleted_path_is_never_deleted_again(self):
         plan = self.plan()
         self.run_plan(plan)
@@ -258,15 +283,15 @@ class SeasonCleanup(unittest.TestCase):
         self.assertEqual(plugin._jobs[key]['cleanup']['state'], 'completed')
         self.assertEqual(self.gateway.copied, uploaded)
 
-    def test_enabling_cleanup_does_not_retroactively_enroll_existing_jobs(self):
+    def test_enabling_cleanup_enrolls_existing_unfinished_jobs(self):
         plugin, key = self.start_plugin(enabled=False)
         plugin.init_plugin(self.config)
         plugin.run_cycle()
-        self.assertFalse(plugin._jobs[key]['cleanup_requested'])
-        self.assert_local_intact()
-        self.assertFalse(self.gateway.detached)
+        self.assertTrue(plugin._jobs[key]['cleanup_requested'])
+        self.assertEqual(plugin._jobs[key]['cleanup']['state'], 'completed')
+        self.assertEqual(self.gateway.detached, [('QB', self.tid)])
 
-    def test_event_remembers_switch_even_if_discovery_is_later(self):
+    def test_discovery_uses_current_default_even_after_early_event(self):
         plugin = Plugin()
         plugin._gateway = self.gateway
         plugin.init_plugin(dict(self.config, cleanup_after_upload=False))
@@ -274,7 +299,7 @@ class SeasonCleanup(unittest.TestCase):
                                                             'season': 1, 'type': '电视剧'}}))
         plugin.init_plugin(self.config)
         plugin.run_cycle()
-        self.assertFalse(next(iter(plugin._jobs.values()))['cleanup_requested'])
+        self.assertTrue(next(iter(plugin._jobs.values()))['cleanup_requested'])
 
     def test_disabling_switch_pauses_cleanup_and_reenable_resumes(self):
         plugin, key = self.start_plugin()

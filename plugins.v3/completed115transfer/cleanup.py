@@ -41,9 +41,9 @@ def root_for(path: str, roots: list[str]) -> str:
     return str(max(map(Path, matches), key=lambda p: len(p.parts)))
 
 
-def digest(path: Path, active) -> str:
+def digest(path: Path, active, *, cloud_sha1: bool = False) -> str:
     """Compare copied sources by content; hardlinks need no full-file reads."""
-    result = hashlib.sha256()
+    result = hashlib.sha1(usedforsecurity=False) if cloud_sha1 else hashlib.sha256()
     with path.open('rb') as handle:
         while block := handle.read(8 * 1024 * 1024):
             if not active():
@@ -68,7 +68,8 @@ def tree_files(path: Path, root: str) -> set[str]:
     return found
 
 
-def build_plan(job: dict, histories: list[dict], directories: list[dict], gateway, active) -> dict:
+def build_plan(job: dict, histories: list[dict], directories: list[dict], gateway, active,
+               *, history_hashes: dict | None = None) -> dict:
     """Freeze all affected local files before touching a task or a hardlink."""
     manifest = job.get('manifest') or []
     if not manifest or not all(x.get('verified') for x in manifest):
@@ -91,7 +92,20 @@ def build_plan(job: dict, histories: list[dict], directories: list[dict], gatewa
         if not active():
             raise Cancelled()
         dest = add(video['source'], library, 'library_video')
-        if file_signature(dest) != video['signature'] or str(dest) != video['resolved_source']:
+        expected = video['signature']
+        current = file_signature(dest)
+        if str(dest) != video['resolved_source'] or items[str(dest)]['signature'] != current:
+            raise ValueError(f'上传后本地视频路径或身份已变化：{dest}')
+        if history_hashes:
+            # Device numbers may change on NAS remount. Still require the exact same inode,
+            # timestamp and size, plus a byte-content check against the live 115 object.
+            if (not (job.get('cleanup') or {}).get('manual')
+                    or dict(expected, dev=current['dev']) != current
+                    or not history_hashes.get(str(dest))
+                    or digest(dest, active, cloud_sha1=True) != history_hashes[str(dest)]
+                    or file_signature(dest) != current):
+                raise ValueError(f'本地视频身份或内容与上传记录不一致，已停止补清理：{dest.name}')
+        elif current != expected:
             raise ValueError(f'上传后本地视频已变化：{dest}')
         row = rows.get(video.get('history_id'))
         if (not row or not row.get('status') or gateway.identity(row) != ('themoviedb', job['media_id'])
@@ -105,7 +119,7 @@ def build_plan(job: dict, histories: list[dict], directories: list[dict], gatewa
         if before['size'] != video['size'] or (not os.path.samefile(source, dest)
                 and digest(source, active) != digest(dest, active)):
             raise ValueError(f'下载源与已上传视频内容不一致：{source}')
-        if before != file_signature(source) or file_signature(dest) != video['signature']:
+        if before != file_signature(source) or file_signature(dest) != current:
             raise ValueError('文件校验期间发生变化，已停止清理')
         name, torrent_hash = row.get('downloader'), str(row.get('download_hash') or '').lower()
         if not name or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', torrent_hash):
@@ -182,19 +196,53 @@ def build_plan(job: dict, histories: list[dict], directories: list[dict], gatewa
     return plan
 
 
+def _reconcile_links(plan: dict) -> None:
+    """Accept only already-gone peers of journaled unlinks and their scoped sidecars."""
+    if not all(task['state'] == 'removed' for task in plan['torrents']):
+        return
+    videos = [i for i in plan['files'] if i['kind'] in ('library_video', 'download_video')]
+    removed = [i['signature'] for i in videos if i['state'] in ('deleting', 'deleted')
+               and not os.path.lexists(i['path'])]
+    if not removed:
+        return
+    # A paired hardlink shares the full signature. Another episode must never be inferred.
+    affected = set()
+    for item in videos:
+        path = Path(item['path'])
+        if item['signature'] in removed and not os.path.lexists(path):
+            item['state'] = 'deleted'
+            affected.add(path.parent)
+            if item['kind'] == 'library_video' and str(path.parent.parent) != item['root']:
+                affected.add(path.parent.parent)
+    for item in plan['files']:
+        if (item['kind'] == 'sidecar' and Path(item['path']).parent in affected
+                and not os.path.lexists(item['path'])):
+            item['state'] = 'deleted'
+
+
 def validate_plan(plan: dict) -> None:
     """Fail closed on replaced files, new members, unknown links or moved directories."""
     if plan.get('version') != 1 or not plan.get('files') or not plan.get('torrents'):
         raise ValueError('清理清单不完整，已停止')
+    _reconcile_links(plan)
+    roots = {item['root'] for item in plan['files']}
+    missing_dirs = set()
     for raw, expected in plan['directories'].items():
         p = Path(raw)
         if p.is_symlink() or getattr(p, 'is_junction', lambda: False)():
             raise ValueError(f'清理目录已变成链接：{raw}')
+        if raw not in roots and not os.path.lexists(p):
+            members = [item for item in plan['files'] if p in Path(item['path']).parents]
+            if members and all(i['state'] == 'deleted' and not os.path.lexists(i['path']) for i in members):
+                missing_dirs.add(raw)
+                continue
         st = p.stat()
         if {'dev': st.st_dev, 'ino': st.st_ino} != expected:
             raise ValueError(f'清理目录已被替换：{raw}')
     live, inodes = set(), {}
     for item in plan['files']:
+        if str(Path(item['path']).parent) in missing_dirs and item['state'] == 'deleted':
+            continue
         p = guard(item['path'], item['root'], missing=True)
         if not p.exists():
             if item['state'] not in ('deleting', 'deleted'):
@@ -209,6 +257,8 @@ def validate_plan(plan: dict) -> None:
         if paths[0].stat().st_nlink > len(paths):
             raise ValueError(f'存在清单外的硬链接，已保留文件：{paths[0].name}')
     for tree in plan['trees']:
+        if tree['path'] in missing_dirs and not os.path.lexists(tree['path']):
+            continue
         current = tree_files(Path(tree['path']), tree['root'])
         expected = set(tree['members']) & live
         if current != expected:
@@ -270,12 +320,18 @@ def execute_plan(plan: dict, gateway, verify_remote, checkpoint, active) -> None
             checkpoint()
             if not active():
                 raise Cancelled()
-            guard(item['path'], item['root'])
-            if file_signature(p) != item['signature']:
-                raise ValueError(f'删除前文件已变化：{p}')
-            p.unlink()
+            try:
+                if os.path.lexists(p):
+                    guard(item['path'], item['root'])
+                    if file_signature(p) != item['signature']:
+                        raise ValueError(f'删除前文件已变化：{p}')
+                    p.unlink()
+            except FileNotFoundError:
+                if os.path.lexists(p):
+                    raise
         item['state'] = 'deleted'
         checkpoint()
+    validate_plan(plan)
     plan['files_complete'] = True
     checkpoint()
 

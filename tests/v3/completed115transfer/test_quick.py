@@ -63,7 +63,7 @@ class QuickActions(unittest.TestCase):
         self.assertFalse(self.gateway.copied)
         self.plugin.run_cycle()
         self.assertEqual(len(self.gateway.copied), 2)
-        self.assertFalse(self.actions(key))
+        self.assertEqual(set(self.actions(key)), {'cleanup_now'})
 
     def test_correction_requires_contiguous_unique_episodes(self):
         self.assertEqual(logic.continuous_total({'files': [{'episodes':[1, 2]}, {'episodes':[2]}]}), 2)
@@ -120,7 +120,7 @@ class QuickActions(unittest.TestCase):
         self.assertEqual(set(self.actions(key)), {'check'})
         self.assertTrue(self.plugin.api_quick(self.actions(key)['check'])['success'])
         self.assertEqual(job['state'], 'pending')
-        self.assertEqual(set(self.actions(key)), {'check', 'stop'})
+        self.assertEqual(set(self.actions(key)), {'check', 'stop', 'cleanup_on'})
         job.update(state='checking')
         self.assertFalse(self.actions(key))
         self.plugin._config['watch_subscriptions'] = False
